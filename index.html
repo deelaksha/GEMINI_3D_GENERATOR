@@ -387,7 +387,10 @@
         `;
         tree.appendChild(emptyNotice);
       } else {
-        model.parts.forEach(part => {
+        const MAX_TREE_ITEMS = 400;
+        const frag = document.createDocumentFragment();
+        const visibleParts = model.parts.slice(0, MAX_TREE_ITEMS);
+        visibleParts.forEach(part => {
           const item = document.createElement('div');
           item.id = `tree-item-${part.id}`;
           item.className = 'p-1.5 rounded hover:bg-slate-800/60 text-slate-300 font-mono text-[11px] flex items-center justify-between cursor-pointer transition';
@@ -399,8 +402,15 @@
             </div>
             <span class="text-[9px] text-slate-500">${part.fileSizeKB || '1.4 KB'}</span>
           `;
-          tree.appendChild(item);
+          frag.appendChild(item);
         });
+        if (model.parts.length > MAX_TREE_ITEMS) {
+          const note = document.createElement('div');
+          note.className = 'p-2 text-[10px] text-slate-500 italic text-center';
+          note.innerText = `Showing first ${MAX_TREE_ITEMS} of ${model.parts.length} parts`;
+          frag.appendChild(note);
+        }
+        tree.appendChild(frag);
       }
 
       // Camera Bookmarks
@@ -455,14 +465,16 @@
       const model = ModelRegistry.getActiveModel();
       const activePart = model ? model.getPart(state.selectedPartId) : null;
 
-      // Update tree active highlight
-      document.querySelectorAll('#sidebar-parts-tree > div').forEach(el => {
-        el.className = 'p-1.5 rounded hover:bg-slate-800/60 text-slate-300 font-mono text-[11px] flex items-center justify-between cursor-pointer transition';
-      });
+      // Update tree active highlight in O(1)
+      if (window._activeTreeEl) {
+        window._activeTreeEl.className = 'p-1.5 rounded hover:bg-slate-800/60 text-slate-300 font-mono text-[11px] flex items-center justify-between cursor-pointer transition';
+        window._activeTreeEl = null;
+      }
       if (activePart) {
         const activeTreeEl = document.getElementById(`tree-item-${activePart.id}`);
         if (activeTreeEl) {
           activeTreeEl.className = 'p-1.5 rounded bg-sky-950/80 border border-sky-500/60 text-sky-200 font-mono text-[11px] flex items-center justify-between cursor-pointer';
+          window._activeTreeEl = activeTreeEl;
         }
       }
 

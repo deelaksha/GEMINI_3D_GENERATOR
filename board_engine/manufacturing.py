@@ -827,8 +827,28 @@ def plan_assembly(design, plates, contacts, bodies):
         group = set(group)
         steps = []
         while len(group) > 1:
+            check_budget()
             best = None
             local = [c for c in cons if c[0] in group and c[1] in group]
+            if len(group) > 400:
+                peeled = False
+                for m in dirs:
+                    edges = {}
+                    for x, y, kind, axis, _j in local:
+                        if not _free(kind, axis, m, True):
+                            edges.setdefault(x, set()).add(y)
+                        if not _free(kind, axis, m, False):
+                            edges.setdefault(y, set()).add(x)
+                    sinks = sorted(v for v in group if not edges.get(v))
+                    if sinks and len(sinks) < len(group):
+                        dir_r = _r(m, 3)
+                        for v in sinks:
+                            steps.append({'remove': [v], 'direction': dir_r})
+                            group.remove(v)
+                        peeled = True
+                        break
+                if peeled:
+                    continue
             connected = {}                      # rest -> does it stay in one piece (the same rest recurs per direction)
             whole = _connected(group, local)
             cut_points = _articulation_points(group, local) if whole else None   # boards whose removal splits the group
@@ -1085,9 +1105,9 @@ def material_issues(design, plates, compensate_kerf=None):
 # Report
 # ---------------------------------------------------------------------------
 
-def manufacturing_report(design, compensate_kerf=None, validation=None):
+def manufacturing_report(design, compensate_kerf=None, validation=None, plates=None, contacts=None):
     """Everything needed to judge whether the design can be made and assembled."""
-    plates = build_plates(design)
+    plates = plates if plates is not None else build_plates(design)
     joint_results, issues, bodies, drills = {}, [], [], []
     with indexed_slots(design):
         results = {j['id']: evaluate_joint(design, plates, j) for j in design['joints']
@@ -1118,7 +1138,7 @@ def manufacturing_report(design, compensate_kerf=None, validation=None):
             if suggested.get(jid):
                 i['suggestion'] = suggested[jid]
     issues += door_gaps(design, plates)
-    contacts = find_contacts(design, plates)
+    contacts = contacts if contacts is not None else find_contacts(design, plates)
     for c in contacts:
         if 'delta' in c:
             issues.append(issue('POSSIBLE_GAP', 'warning', 'connection',

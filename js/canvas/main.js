@@ -89,28 +89,46 @@ function formatCode() {
   } catch (e) { toast(`Cannot format: ${e.message}`, true); }
 }
 
-/** Character range {from, to} of the JSON object that defines `id` (scans braces, skipping strings). */
+/** Build a single-pass Map<id, {from, to}> of board object ranges in the editor text. */
+let boardIndexCache = { text: null, map: new Map(), list: [] };
+function getBoardIndex(text) {
+  if (boardIndexCache.text === text) return boardIndexCache;
+  const map = new Map(), list = [];
+  const re = /"id"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const id = m[1];
+    let depth = 0, start = -1;
+    for (let i = m.index; i >= 0; i--) {
+      const c = text[i];
+      if (c === '}') depth++;
+      else if (c === '{') { if (depth === 0) { start = i; break; } depth--; }
+    }
+    if (start < 0) continue;
+    let inStr = false;
+    depth = 0;
+    let end = -1;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) { if (c === '\\') i++; else if (c === '"') inStr = false; continue; }
+      if (c === '"') inStr = true;
+      else if (c === '{') depth++;
+      else if (c === '}' && --depth === 0) { end = i + 1; break; }
+    }
+    if (end > start && !map.has(id)) {
+      const r = { id, from: start, to: end };
+      map.set(id, r);
+      list.push(r);
+    }
+  }
+  list.sort((a, b) => a.from - b.from);
+  boardIndexCache = { text, map, list };
+  return boardIndexCache;
+}
+
+/** Character range {from, to} of the JSON object that defines `id`. */
 function objectRange(text, id) {
-  const re = new RegExp(`"id"\\s*:\\s*"${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`);
-  const m = re.exec(text);
-  if (!m) return null;
-  let depth = 0, start = -1;
-  for (let i = m.index; i >= 0; i--) {
-    const c = text[i];
-    if (c === '}') depth++;
-    else if (c === '{') { if (depth === 0) { start = i; break; } depth--; }
-  }
-  if (start < 0) return null;
-  let inStr = false;
-  depth = 0;
-  for (let i = start; i < text.length; i++) {
-    const c = text[i];
-    if (inStr) { if (c === '\\') i++; else if (c === '"') inStr = false; continue; }
-    if (c === '"') inStr = true;
-    else if (c === '{') depth++;
-    else if (c === '}' && --depth === 0) return { from: start, to: i + 1 };
-  }
-  return null;
+  return getBoardIndex(text).map.get(id) || null;
 }
 
 let boardMark = null;
@@ -128,9 +146,14 @@ function highlightBoard(id, scroll = true) {
 function boardAtCursor() {
   if (!S.result?.model3d) return null;
   const text = cm.getValue(), idx = cm.indexFromPos(cm.getCursor());
-  for (const c of S.result.model3d.components) {
-    const r = objectRange(text, c.id);
-    if (r && idx >= r.from && idx <= r.to) return c.id;
+  const { list } = getBoardIndex(text);
+  let lo = 0, hi = list.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const r = list[mid];
+    if (idx < r.from) hi = mid - 1;
+    else if (idx > r.to) lo = mid + 1;
+    else return r.id;
   }
   return null;
 }
@@ -143,8 +166,19 @@ cm.on('cursorActivity', () => {
   }, 250);
 });
 cm.on('change', () => {
-  try { localStorage.setItem(DRAFT_KEY, cm.getValue()); } catch (e) { /* ignore */ }
   setStatus('dirty');
+  const huge = cm.lineCount() > 5000;
+  if (cm.getOption('matchBrackets') === huge) {
+    cm.setOption('matchBrackets', !huge);
+    cm.setOption('styleActiveLine', !huge);
+  }
+  clearTimeout(cm._draftT);
+  cm._draftT = setTimeout(() => {
+    try {
+      const val = cm.getValue();
+      if (val.length <= 500_000) localStorage.setItem(DRAFT_KEY, val);
+    } catch (e) { /* ignore */ }
+  }, 500);
 });
 
 // ---------------------------------------------------------------------------
@@ -631,7 +665,7 @@ async function compile(production = true) {
       setStatus(first.compiled ? 'ok' : 'err', `${$('#compile-status').innerText} · preparing cut sheets…`);
       try {
         const full = await Api.canvasCompile(source, true, { repair_prompt: true, machine: machine(), requirements: $('#in-req').value });
-        if (cm.getValue() === source) { S.result = full; render(true); showStatus(full); offerFixPrompt(full, source); }
+        if (cm.getValue() === source) { S.result = full; render(true, true); showStatus(full); offerFixPrompt(full, source); }
       } catch (e) {
         showStatus(first);
         if (cm.getValue() === source) offerFixPrompt(first, source);
@@ -664,7 +698,7 @@ async function compile(production = true) {
   }
 }
 
-function render(keepCamera = false) {
+function render(keepCamera = false, skip3D = false) {
   const r = S.result;
   renderDiagnostics();
   markEditor();
@@ -674,10 +708,12 @@ function render(keepCamera = false) {
   $('#btn-resize').disabled = !r?.model3d;
   $('#pv-empty').hidden = !!r?.model3d;
   if (r?.model3d) {
-    if (!keepCamera) view3d._framed = false;
-    view3d.load(r.model3d);
-    $('#btn-play-motion').hidden = !r.model3d.motions?.length;
-    $('#btn-play-motion').setAttribute('aria-pressed', 'false');
+    if (!skip3D) {
+      if (!keepCamera) view3d._framed = false;
+      view3d.load(r.model3d);
+      $('#btn-play-motion').hidden = !r.model3d.motions?.length;
+      $('#btn-play-motion').setAttribute('aria-pressed', 'false');
+    }
     const s = r.summary;
     const j = LASER && r.job?.totals;
     $('#pv-summary').textContent = `${s.boards} boards · ${s.joined}/${s.joints} joints${r.layout ? ` · ${r.layout.nesting.sheet_count} sheet(s)` : ''}`
@@ -736,17 +772,22 @@ function renderDiagnostics() {
       </div>
     </div>` : `<div class="dg ok"><span class="dot ok"></span><div><div class="msg">No errors or warnings${r.layout?.ready_for_production ? ' — ready for production' : ''}. The notes below are for information only.</div></div></div>`;
 
-  list.innerHTML = banner + ds.map((d, i) => `<div class="dg" data-i="${i}">
+  const MAX_DIAG_DOM = 200;
+  const shownDs = ds.slice(0, MAX_DIAG_DOM);
+  const extraDiagNote = ds.length > MAX_DIAG_DOM
+    ? `<div class="dg"><span class="dot warn"></span><div><div class="msg">Showing first ${MAX_DIAG_DOM} of ${ds.length} diagnostics. Click <b>Copy fix prompt</b> for the full summary.</div></div></div>`
+    : '';
+  list.innerHTML = banner + shownDs.map((d, i) => `<div class="dg" data-i="${i}">
     <span class="dot ${d.severity === 'error' ? 'err' : d.severity === 'warning' ? 'warn' : ''}"></span>
     <div><div class="meta">${d.production ? 'PRODUCTION · ' : ''}${esc(d.code)}${d.board ? ' · ' + esc(d.board) : ''}${d.line ? ' · line ' + d.line : ''}</div>
       <div class="msg">${esc(d.message)}</div>
       ${d.calc?.length ? `<details class="calc"><summary>Calculation</summary><pre>${d.calc.map(esc).join('\n')}</pre></details>` : ''}
       ${d.fixes?.length ? `<div class="fixes">${d.fixes.map((f, k) => `<button class="btn ${f.safe ? 'safe' : ''}" data-fix="${i}:${k}" title="${f.safe ? 'Unambiguous correction' : 'Changes the design — you will be asked to confirm'}">${f.safe ? '✓ ' : ''}${esc(f.title)}</button>`).join('')}</div>` : ''}
-    </div></div>`).join('');
+    </div></div>`).join('') + extraDiagNote;
 
-  $$('.dg', list).forEach((el) => (el.onclick = (ev) => {
+  $$('.dg[data-i]', list).forEach((el) => (el.onclick = (ev) => {
     if (ev.target.closest('[data-fix]')) return;
-    const d = ds[+el.dataset.i];
+    const d = shownDs[+el.dataset.i];
     if (!d) return;
     if (d.line) { cm.focus(); cm.setCursor({ line: d.line - 1, ch: 0 }); cm.scrollIntoView({ line: d.line - 1, ch: 0 }, 80); }
     if (d.board) select(d.board, 'diag');
@@ -754,8 +795,8 @@ function renderDiagnostics() {
   }));
   $$('[data-fix]', list).forEach((b) => (b.onclick = () => {
     const [i, k] = b.dataset.fix.split(':').map(Number);
-    const fix = ds[i].fixes[k];
-    fix.safe ? applyFix(fix) : confirmFix(fix, ds[i]);
+    const fix = shownDs[i].fixes[k];
+    fix.safe ? applyFix(fix) : confirmFix(fix, shownDs[i]);
   }));
 }
 
@@ -763,8 +804,10 @@ function markEditor() {
   S.marks.forEach((h) => cm.removeLineClass(h, 'background'));
   S.marks = [];
   cm.clearGutter('cv-marks');
+  let count = 0;
   for (const d of S.result?.diagnostics || []) {
     if (!d.line || d.line > cm.lineCount() || !['error', 'warning'].includes(d.severity)) continue;
+    if (count++ >= 200) break;
     const h = cm.addLineClass(d.line - 1, 'background', d.severity === 'error' ? 'cm-err-line' : 'cm-warn-line');
     S.marks.push(h);
     const m = document.createElement('div');

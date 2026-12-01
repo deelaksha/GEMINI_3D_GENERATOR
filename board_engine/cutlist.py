@@ -65,9 +65,9 @@ def _is_rect(poly):
     return abs(abs(G.signed_area(pts)) - r['length'] * r['width']) < 1e-3 * max(1.0, r['length'] * r['width'])
 
 
-def _connections(design, comp_id, joint_results):
+def _connections(joints, comp_id, joint_results):
     out = []
-    for j in design['joints']:
+    for j in joints:
         if comp_id not in (j['a'], j['b']):
             continue
         other = j['b'] if j['a'] == comp_id else j['a']
@@ -86,7 +86,7 @@ def _connections(design, comp_id, joint_results):
     return out
 
 
-def board_entry(design, plate, joint_results, drills):
+def board_entry(design, plate, joint_results, drills, comp_joints=None):
     comp = plate.comp
     cid = comp['id']
     rect = G.oriented_rect(plate.cut)
@@ -94,8 +94,9 @@ def board_entry(design, plate, joint_results, drills):
     rectangular = _is_rect(plate.cut) and not comp.get('tabs')
     n = len(comp['outline'])
     banding = {b['edge']: b for b in comp.get('edge_banding', [])}
+    joints_for_comp = comp_joints if comp_joints is not None else [j for j in design['joints'] if cid in (j['a'], j['b'])]
     bevels = {}
-    for j in design['joints']:
+    for j in joints_for_comp:
         res = joint_results.get(j['id']) or {}
         if j['type'] == 'edge_mitre' and res.get('bevel') and cid in (j['a'], j['b']):
             e = j['a_edge'] if j['a'] == cid else j['b_edge']
@@ -171,7 +172,7 @@ def board_entry(design, plate, joint_results, drills):
         **({'colors': plate.comp['colors']} if plate.comp.get('colors') else {}),
         'edges': edges,
         'operations': ops,
-        'connections': _connections(design, cid, joint_results),
+        'connections': _connections(joints_for_comp, cid, joint_results),
     }
     entry['_sig'] = _signature(comp, plate, rect, drills, banding, bevels)
     return entry
@@ -211,14 +212,24 @@ def _signature(comp, plate, rect, drills, banding, bevels):
     return best
 
 
-def cut_list(design, mfg=None):
+def cut_list(design, mfg=None, plates=None):
     """Per-board identification plus the grouped cut list (quantities of identical boards)."""
     mfg = mfg or manufacturing_report(design)
-    plates = build_plates(design)
+    plates = plates if plates is not None else build_plates(design)
     with indexed_slots(design):
         joint_results = {j['id']: evaluate_joint(design, plates, j) for j in design['joints']
                          if j['a'] in plates and j['b'] in plates}
-    boards = [board_entry(design, plates[c['id']], joint_results, mfg['drilling']) for c in design['components']]
+    joints_by_comp = {}
+    for j in design['joints']:
+        joints_by_comp.setdefault(j['a'], []).append(j)
+        if j['b'] != j['a']:
+            joints_by_comp.setdefault(j['b'], []).append(j)
+    drills_by_comp = {}
+    for d in mfg['drilling']:
+        drills_by_comp.setdefault(d['component'], []).append(d)
+    boards = [board_entry(design, plates[c['id']], joint_results, drills_by_comp.get(c['id'], ()),
+                          comp_joints=joints_by_comp.get(c['id'], ()))
+              for c in design['components']]
     groups = {}
     for b in boards:
         key = (b['material'], b['material_type'], b['thickness'], b['grain'], b['_sig'],

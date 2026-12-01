@@ -23,6 +23,7 @@ in front of it) gaps are running clearances and edges need not line up.
 Boards tilted off the axes are skipped (their boxes do not show their faces). Each issue carries `calc`: the lines of
 arithmetic that prove it, and a `suggestion` move where one board can simply be shifted.
 """
+import math
 import statistics
 from collections import Counter
 
@@ -102,8 +103,8 @@ def inspect(plates, joints=(), bodies=None):
         A, B = box[a], box[b]
         lo_f, hi_f = (A[1][k], B[0][k]) if A[1][k] <= B[0][k] else (B[1][k], A[0][k])
         plane = [j for j in range(3) if j != k]
-        for c in ids:
-            if c in (a, b):
+        for c in spacer_cands.get(a, ()):
+            if c == b:
                 continue
             C = box[c]
             # it must stand inside the area where the two faces overlap, not merely touch its rim (the ground under
@@ -114,8 +115,16 @@ def inspect(plates, joints=(), bodies=None):
         return False
 
     touching = {i: [] for i in ids}
+    near_pairs = G.near_pairs([box[i] for i in ids], SLIT)
+    spacer_cands = {}
+    for x, y in near_pairs:
+        a, b = ids[x], ids[y]
+        g = _gaps(box[a], box[b])
+        if max(g) <= TOUCH:
+            spacer_cands.setdefault(a, []).append(b)
+            spacer_cands.setdefault(b, []).append(a)
     # 1. pair by pair: slits, unjoined contact, almost-flush edges (all need the boxes within SLIT)
-    for x, y in G.near_pairs([box[i] for i in ids], SLIT):
+    for x, y in near_pairs:
         a, b = ids[x], ids[y]
         A, B = box[a], box[b]
         g = _gaps(A, B)

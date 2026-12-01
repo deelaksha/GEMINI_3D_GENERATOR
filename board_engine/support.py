@@ -62,11 +62,11 @@ def _world_vertices(pl):
     return [pl.frame.to_world([x, y, z]) for x, y in pl.cut for z in (-pl.t / 2.0, pl.t / 2.0)]
 
 
-def _resting_contacts(design, plates, tol):
+def _resting_contacts(design, plates, tol, contacts=None):
     """(upper, lower) pairs of undeclared boards where the upper one lies on top of the lower one."""
     from .manufacturing import find_contacts
     out = set()
-    for c in find_contacts(design, plates, tol):
+    for c in (contacts if contacts is not None else find_contacts(design, plates, tol)):
         if c['gap'] > tol['contact'] or abs(c['normal'][1]) < VERTICAL:
             continue
         a, b = plates[c['a']], plates[c['b']]
@@ -76,7 +76,7 @@ def _resting_contacts(design, plates, tol):
     return out
 
 
-def support_report(design, plates=None, tol=TOL):
+def support_report(design, plates=None, tol=TOL, contacts=None):
     plates = plates if plates is not None else build_plates(design)
     mounting = design.get('mounting', 'floor')
     issues = []
@@ -97,7 +97,7 @@ def support_report(design, plates=None, tol=TOL):
     for j in joints:
         adj[j['a']].add(j['b'])
         adj[j['b']].add(j['a'])
-    resting_pairs = _resting_contacts(design, plates, tol)
+    resting_pairs = _resting_contacts(design, plates, tol, contacts=contacts)
 
     status = {pid: 'anchored' for pid in anchors}
     rests_on = defaultdict(set)

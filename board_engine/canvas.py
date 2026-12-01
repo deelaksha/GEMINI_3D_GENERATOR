@@ -311,6 +311,7 @@ _ORIGIN = contextvars.ContextVar('expanded_ids', default={})   # generated id ->
 _REQUIREMENTS = contextvars.ContextVar('requirements', default=None)   # the requirement text of this compile
 _BRIEF = contextvars.ContextVar('brief', default=None)   # the validated design brief of this compile (brief.py)
 _SNAPSHOT_KEY = contextvars.ContextVar('snapshot_key', default=None)   # identifies this compile's input
+_ID_LINES = contextvars.ContextVar('id_lines', default=None)           # precomputed {id: 1-based line} for src
 
 # The editor compiles twice: a fast pass (3D and checks) and then the same code with production. The fast pass keeps
 # its state here, so the production pass only adds the production work instead of compiling everything again.
@@ -341,7 +342,11 @@ def _snapshot_path(key):
 
 
 def _remember(key, result, design):
-    snap = copy.deepcopy((result, design))
+    if len(design.get('components') or ()) > 500:
+        # Large multi-thousand-board snapshots are expensive to deepcopy; _tail only mutates top-level keys + diagnostics.
+        snap = (dict(result, diagnostics=list(result['diagnostics'])), design)
+    else:
+        snap = copy.deepcopy((result, design))
     with _SNAPSHOTS_LOCK:
         _SNAPSHOTS[key] = snap
         _SNAPSHOTS.move_to_end(key)
@@ -369,6 +374,9 @@ def _recall(key):
     with _SNAPSHOTS_LOCK:
         snap = _SNAPSHOTS.get(key)
     if snap:
+        result, design = snap
+        if len(design.get('components') or ()) > 500:
+            return dict(result, diagnostics=list(result['diagnostics'])), design
         return copy.deepcopy(snap)
     if SNAPSHOT_DIR:
         try:
@@ -380,8 +388,27 @@ def _recall(key):
     return None
 
 
+def _build_id_line_index(src, off):
+    """Single-pass O(|src|) index of ``"id": "..."`` occurrences -> 1-based line number."""
+    if not isinstance(src, str):
+        return {}
+    index = {}
+    last_pos, line = 0, 1 + off
+    for m in re.finditer(r'"id"\s*:\s*"((?:[^"\\]|\\.)*)"', src):
+        pos = m.start()
+        line += src.count('\n', last_pos, pos)
+        last_pos = pos
+        ident = m.group(1)
+        if ident not in index:
+            index[ident] = line
+    return index
+
+
 def _id_line(src, ident, off):
     ident = _ORIGIN.get().get(ident, ident)
+    idx = _ID_LINES.get()
+    if idx is not None:
+        return idx.get(str(ident))
     m = re.search(r'"id"\s*:\s*"' + re.escape(str(ident)) + r'"', src)
     return src[:m.start()].count('\n') + 1 + off if m else None
 
@@ -2083,6 +2110,14 @@ def _compile_v1(data, src, off, design_id, result, run_production, machine=None)
     from .motion import add_axle_holes, parse_motions
     motions = parse_motions(data, _ORIGIN.get(), diags, diag, line=_key_line(src, 'motions', off))
     add_axle_holes(data, motions, mat['thickness'], diags, diag)
+    id_line_token = _ID_LINES.set(_build_id_line_index(src, off))
+    try:
+        return _compile_v1_body(data, src, off, design_id, result, run_production, machine, product, mat, mounting, diags, motions)
+    finally:
+        _ID_LINES.reset(id_line_token)
+
+
+def _compile_v1_body(data, src, off, design_id, result, run_production, machine, product, mat, mounting, diags, motions):
     boards = _check_boards(data, mat, diags, src, off)
     if not boards:
         return result
@@ -2399,12 +2434,14 @@ def _finish(design, result, boards, run_production, raw_conns=None, held=(), con
                 held.add(d['board'])
     report = validate_design(design)
     _progress('model', 0, 2)
-    support = support_report(design)
-    _progress('model', 1, 2)
     from .connectivity import analyze
-    from .model import build_plates
     from .inspection import inspect
+    from .manufacturing import find_contacts
+    from .model import build_plates
     plates = build_plates(design)
+    contacts = find_contacts(design, plates)
+    support = support_report(design, plates=plates, contacts=contacts)
+    _progress('model', 1, 2)
     conn = analyze(design, plates, support)
     bodies = {cid: ([float(v) for v in bd.raw['position']], [bd.raw['position'][k] + bd.raw['size'][k] for k in range(3)])
               for cid, bd in boards.items() if _laid_out(bd.raw)}
@@ -2490,15 +2527,17 @@ def _finish(design, result, boards, run_production, raw_conns=None, held=(), con
     _retarget_fixes(diags, boards)
     if not run_production and _SNAPSHOT_KEY.get():
         _remember(_SNAPSHOT_KEY.get(), result, design)       # the production request that follows starts from here
-    return _tail(result, design, diags, run_production, machine)
+    return _tail(result, design, diags, run_production, machine, validation=report, plates=plates,
+                 support=support, contacts=contacts)
 
 
-def _tail(result, design, diags, run_production, machine):
+def _tail(result, design, diags, run_production, machine, validation=None, plates=None, support=None, contacts=None):
     """Production (cut sheets, cut list, job), painting guide and the summary: the last part of a compile."""
     from .views import production_package
     if run_production and design['components']:
         try:
-            pkg = production_package(design, {'compensate_kerf': True})
+            pkg = production_package(design, {'compensate_kerf': True}, validation=validation,
+                                     plates=plates, support=support, contacts=contacts)
             result['layout'] = {'nesting': pkg['nesting'], 'cut': pkg['cut'], 'ready_for_production': pkg['ready_for_production'],
                                 'blocking_issues': pkg['blocking_issues'][:50], 'blocking_total': len(pkg['blocking_issues'])}
             result['cut_list'] = pkg.get('cut_list')

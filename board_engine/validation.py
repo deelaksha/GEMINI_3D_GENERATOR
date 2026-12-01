@@ -340,7 +340,9 @@ def joining_loop(design):
         GROWING_JOINTS.reset(t1)
 
 
-def slot_users(design, comp_id, slot_id, exclude_joint=None):
+def slot_users(design, comp_id, slot_id, exclude_joint=None, slot_index=None):
+    if slot_index is not None:
+        return [jid for jid in slot_index.get((comp_id, slot_id), ()) if jid != exclude_joint]
     cur = _SLOT_INDEX.get()
     if cur and cur[0] is design['joints']:
         return [i for i in cur[1].get((comp_id, slot_id), ()) if i != exclude_joint]
@@ -352,7 +354,7 @@ def slot_users(design, comp_id, slot_id, exclude_joint=None):
             and j.get('slot') == slot_id and j['id'] != exclude_joint]
 
 
-def evaluate_joint(design, plates, joint, tol=TOL):
+def evaluate_joint(design, plates, joint, tol=TOL, slot_index=None):
     """Evaluate a joint spec against current geometry.
 
     Returns {'ok': bool, 'issues': [...], 'matched_slot': id|None, 'location': [x,y,z]|None}
@@ -382,13 +384,14 @@ def evaluate_joint(design, plates, joint, tol=TOL):
     fn = {'tab_slot': _eval_tab_slot, 'edge_butt': _eval_edge_butt,
           'edge_mitre': _eval_edge_mitre, 'face_lap': _eval_face_lap, 'hinge': _eval_hinge,
           'finger': _eval_finger, 'cross_lap': _eval_cross_lap}[joint['type']]
-    res = fn(design, a, b, joint, tol, issues)
+    res = (_eval_tab_slot(design, a, b, joint, tol, issues, slot_index=slot_index)
+           if fn is _eval_tab_slot else fn(design, a, b, joint, tol, issues))
     res['issues'] = issues
     res['ok'] = not any(i['severity'] == 'error' for i in issues)
     return res
 
 
-def _eval_tab_slot(design, a, b, joint, tol, issues):
+def _eval_tab_slot(design, a, b, joint, tol, issues, slot_index=None):
     jid = joint['id']
     comps = [a.id, b.id]
     tab = _find_tab(a.comp, joint['tab'])
@@ -558,7 +561,7 @@ def _eval_tab_slot(design, a, b, joint, tol, issues):
                             repair={'action': 'create_slot', 'component': b.id, 'feature': new_slot}))
         return dict(measured, matched_slot=None, location=location)
 
-    users = slot_users(design, b.id, slot['id'], exclude_joint=jid)
+    users = slot_users(design, b.id, slot['id'], exclude_joint=jid, slot_index=slot_index)
     if users:
         issues.append(issue('SLOT_ALREADY_USED', 'error', 'joint',
                             f"Slot '{slot['id']}' on '{b.id}' already receives joint '{users[0]}'.",
@@ -1136,20 +1139,161 @@ _INTERFERENCE_CACHE = {}
 INTERFERENCE_CACHE_MAX = 200_000    # pairs: enough for a 10,000-board design, so a second validation reuses them
 
 
+def _interference_cache_key(a, b, tol):
+    pa, pb = a.frame.p, b.frame.p
+    rel_p = (round(pb[0] - pa[0], 6), round(pb[1] - pa[1], 6), round(pb[2] - pa[2], 6))
+    return (rel_p, a.shape_signature(), b.shape_signature(), tol['contact'], tol['sample_step'])
+
+
+def _store_interference_cache(key, pa, raw):
+    if len(_INTERFERENCE_CACHE) > INTERFERENCE_CACHE_MAX:
+        for k_old in list(_INTERFERENCE_CACHE)[:5000]:
+            del _INTERFERENCE_CACHE[k_old]
+    rel_hits = [dict(h, location=[h['location'][k] - pa[k] for k in range(3)]) for h in raw]
+    _INTERFERENCE_CACHE[key] = rel_hits
+    return rel_hits
+
+
+def _expand_interference_hits(rel_hits, pa):
+    return [dict(h, location=[round(h['location'][k] + pa[k], 2) for k in range(3)]) for h in rel_hits]
+
+
 def plate_interference(a, b, tol=TOL):
     """Return a list of {'kind', 'length'|'area', 'location'} regions where two plates share material.
 
-    Pure function of the two plates' geometry and the tolerances, so results are memoised per geometry
-    pair: a join or edit changes one board, and every other pair is reused on the next validation."""
+    Pure function of the two plates' relative placement and local geometry, so translated identical
+    pairs reuse cached hits shifted back to world coordinates."""
     if not _aabb_overlap(a, b, -0.01):
         return []
-    key = (a.signature(), b.signature(), tol['contact'], tol['sample_step'])
+    pa = a.frame.p
+    key = _interference_cache_key(a, b, tol)
     hit = _INTERFERENCE_CACHE.get(key)
     if hit is None:
-        if len(_INTERFERENCE_CACHE) > INTERFERENCE_CACHE_MAX:
-            _INTERFERENCE_CACHE.clear()
-        hit = _INTERFERENCE_CACHE[key] = _plate_interference(a, b, tol)
-    return copy.deepcopy(hit)
+        hit = _store_interference_cache(key, pa, _plate_interference(a, b, tol))
+    return _expand_interference_hits(hit, pa)
+
+
+def _is_orthogonal_plate(plate):
+    """True when the plate frame is world-axis-aligned and every outline/feature edge is horizontal or vertical."""
+    cached = getattr(plate, '_is_ortho', None)
+    if cached is not None:
+        return cached
+    R = plate.frame.R
+    if not all(abs(abs(R[i][j]) - 1.0) < 1e-6 or abs(R[i][j]) < 1e-6 for i in range(3) for j in range(3)):
+        plate._is_ortho = False
+        return False
+
+    def _ortho_poly(poly):
+        n = len(poly)
+        for i in range(n):
+            a, b = poly[i], poly[(i + 1) % n]
+            if abs(a[0] - b[0]) > 1e-6 and abs(a[1] - b[1]) > 1e-6:
+                return False
+        return True
+
+    ok = _ortho_poly(plate.cut) and all(_ortho_poly(poly) for _f, poly in plate.feature_polys)
+    plate._is_ortho = ok
+    return ok
+
+
+def _outline_edges(plate):
+    """Cached edge list for `plate.cut`."""
+    edges = getattr(plate, '_cut_edges', None)
+    if edges is None:
+        cut = plate.cut
+        n = len(cut)
+        edges = [(cut[i], cut[(i + 1) % n]) for i in range(n)]
+        plate._cut_edges = edges
+    return edges
+
+
+def _ortho_band_indices(plate, p0, u, lo, hi, pad=0.0):
+    """Feature indices of `plate` whose 2D box overlaps [lo - pad, hi + pad] along line p0 + u*s."""
+    if not plate.feature_polys:
+        return ()
+    u_loc = plate.frame.dir_to_local(u)
+    p0_loc = plate.frame.to_local(p0)
+    if abs(u_loc[0]) > 0.5:
+        c0, c1 = p0_loc[0] + u_loc[0] * lo, p0_loc[0] + u_loc[0] * hi
+        return _features_in(plate, 0, min(c0, c1) - pad - 1e-6, max(c0, c1) + pad + 1e-6)
+    if abs(u_loc[1]) > 0.5:
+        c0, c1 = p0_loc[1] + u_loc[1] * lo, p0_loc[1] + u_loc[1] * hi
+        return _features_in(plate, 1, min(c0, c1) - pad - 1e-6, max(c0, c1) + pad + 1e-6)
+    return range(len(plate.feature_polys))
+
+
+def _critical_s_values(plate, p0, u, lo, hi, margin=0.0, feat_indices=None):
+    """Sorted u-coordinates of outline and band-local feature vertices of `plate` within [lo, hi], expanded by ±margin."""
+    u_loc = plate.frame.dir_to_local(u)
+    p0_loc = plate.frame.to_local(p0)
+    ux, uy = u_loc[0], u_loc[1]
+    ox, oy = p0_loc[0], p0_loc[1]
+    if feat_indices is None:
+        feat_indices = _ortho_band_indices(plate, p0, u, lo, hi, margin)
+    polys = [plate.cut] + [plate.feature_polys[i][1] for i in feat_indices]
+    vals = []
+    for poly in polys:
+        for vx, vy in poly:
+            s = (vx - ox) * ux + (vy - oy) * uy
+            if margin > 0.0:
+                if hi >= s - margin and s - margin >= lo:
+                    vals.append(s - margin)
+                if hi >= s + margin and s + margin >= lo:
+                    vals.append(s + margin)
+            if lo <= s <= hi:
+                vals.append(s)
+    return vals
+
+
+def _plate_interference_ortho(a, b, tol, p0, u, lo, hi):
+    """Exact event-driven crossing overlap along line p0 + u*s for orthogonal axis-aligned plates."""
+    a_idxs = _ortho_band_indices(a, p0, u, lo, hi, tol['contact'])
+    b_idxs = _ortho_band_indices(b, p0, u, lo, hi, tol['contact'])
+    coords = {lo, hi}
+    for s in _critical_s_values(a, p0, u, lo, hi, tol['contact'], feat_indices=a_idxs):
+        coords.add(round(s, 7))
+    for s in _critical_s_values(b, p0, u, lo, hi, tol['contact'], feat_indices=b_idxs):
+        coords.add(round(s, 7))
+    pts = sorted(coords)
+    if len(pts) < 2:
+        return []
+    feat_bundles = {
+        a.id: (_outline_edges(a), [(_feature_index(a)['edges'][i], -math.inf, math.inf) for i in a_idxs]),
+        b.id: (_outline_edges(b), [(_feature_index(b)['edges'][i], -math.inf, math.inf) for i in b_idxs]),
+    }
+    hit_runs = []
+    for idx in range(len(pts) - 1):
+        s0, s1 = pts[idx], pts[idx + 1]
+        if s1 - s0 <= 1e-6:
+            continue
+        sm = 0.5 * (s0 + s1)
+        hit = False
+        for P, Q in ((a, b), (b, a)):
+            vP = G.v_norm(G.v_cross(P.frame.normal, u))
+            vp_loc, vq_loc = P.frame.dir_to_local(vP), Q.frame.dir_to_local(vP)
+            p_feats, q_feats = feat_bundles[P.id], feat_bundles[Q.id]
+            for off in (-P.t / 2.0, 0.0, P.t / 2.0):
+                base = G.v_add(p0, G.v_scale(P.frame.normal, off))
+                w = [base[0] + u[0] * sm, base[1] + u[1] * sm, base[2] + u[2] * sm]
+                pq = Q.frame.to_local(w)
+                ivs = _slab_interval(pq[2], vq_loc[2], Q.t / 2.0 - tol['contact'])
+                if ivs:
+                    ivs = _intersect(_material_intervals(P, P.frame.to_local(w), vp_loc, 0.0, features=p_feats), ivs)
+                if ivs:
+                    ivs = _intersect(ivs, _material_intervals(Q, pq, vq_loc, tol['contact'], features=q_feats))
+                if any(r1 - r0 > 1e-6 for r0, r1 in ivs):
+                    hit = True
+                    break
+            if hit:
+                break
+        if hit:
+            if hit_runs and s0 - hit_runs[-1][1] <= 1e-5:
+                hit_runs[-1][1] = s1
+            else:
+                hit_runs.append([s0, s1])
+    return [{'kind': 'crossing', 'length': _r(s1 - s0),
+             'location': _r(G.v_add(p0, G.v_scale(u, 0.5 * (s0 + s1))))}
+            for s0, s1 in hit_runs if s1 - s0 > 1e-4]
 
 
 PARALLEL_PAIRS = 20000       # board pairs: below this, checking them here is faster than starting worker processes
@@ -1178,9 +1322,10 @@ def parallel_interference(plates, pairs, tol=TOL, label='collisions'):
         if not _aabb_overlap(plates[a], plates[b], -0.01):
             out[n] = []
             continue
-        hit = _INTERFERENCE_CACHE.get((plates[a].signature(), plates[b].signature(), tol['contact'], tol['sample_step']))
+        pa, pb = plates[a], plates[b]
+        hit = _INTERFERENCE_CACHE.get(_interference_cache_key(pa, pb, tol))
         if hit is not None:
-            out[n] = copy.deepcopy(hit)
+            out[n] = _expand_interference_hits(hit, pa.frame.p)
         else:
             todo.append(n)
     if workers < 2 or len(todo) < PARALLEL_PAIRS:
@@ -1204,9 +1349,7 @@ def parallel_interference(plates, pairs, tol=TOL, label='collisions'):
         chunk = chunks[c]
         for n, hit in zip(chunk, hits):
             a, b = plates[pairs[n][0]], plates[pairs[n][1]]
-            if len(_INTERFERENCE_CACHE) > INTERFERENCE_CACHE_MAX:
-                _INTERFERENCE_CACHE.clear()
-            _INTERFERENCE_CACHE[(a.signature(), b.signature(), tol['contact'], tol['sample_step'])] = hit
+            _store_interference_cache(_interference_cache_key(a, b, tol), a.frame.p, hit)
             out[n] = copy.deepcopy(hit)
         finished[0] += len(chunk)
         progress(label, finished[0], len(todo), a=pairs[chunk[-1]][0], b=pairs[chunk[-1]][1])
@@ -1279,6 +1422,8 @@ def _plate_interference(a, b, tol):
     lo, hi = max(ranges[0][0], ranges[1][0]), min(ranges[0][1], ranges[1][1])
     if hi <= lo:
         return []
+    if _is_orthogonal_plate(a) and _is_orthogonal_plate(b) and abs(G.v_dot(na, nb)) < 1e-6:
+        return _plate_interference_ortho(a, b, tol, p0, u, lo, hi)
     # Solid-vs-solid test (not just mid-plane vs mid-plane): at every station s along the line, take the
     # cross-section of board P through its mid-plane and both faces (P-local) and intersect, in r, the part
     # that is P's material with the part that lies inside Q's thickness slab AND on Q's material (Q-local).
@@ -1443,6 +1588,22 @@ def _station_features(plate, base_w, u_w, v_loc, lo, step, n):
     return act
 
 
+def _plate_edges(plate):
+    """Cached edge lists for `plate.cut` and each feature polygon."""
+    cached = getattr(plate, '_cached_edges', None)
+    if cached is None:
+        cut = plate.cut
+        n = len(cut)
+        cut_edges = [(cut[i], cut[(i + 1) % n]) for i in range(n)]
+        feat_edges = []
+        for (_f, poly), box in zip(plate.feature_polys, plate._feature_boxes):
+            m = len(poly)
+            feat_edges.append(([(poly[i], poly[(i + 1) % m]) for i in range(m)], box))
+        cached = (cut_edges, feat_edges)
+        plate._cached_edges = cached
+    return cached
+
+
 def _material_intervals(plate, p, v, shrink, features=None, window=None):
     """r-intervals where local point p + v*r is solid material (outline minus cut-outs), shrunk by `shrink` mm.
 
@@ -1456,11 +1617,12 @@ def _material_intervals(plate, p, v, shrink, features=None, window=None):
         return []
     holes = []                          # every cut-out crossing of this line, subtracted in one sweep below
     if features is None:
-        ivs = _polygon_line_intervals(plate.cut, p, v)
+        cut_edges, feat_edges = _plate_edges(plate)
+        ivs = _edge_line_intervals(cut_edges, p, v)
         if ivs:
-            for (_f, poly), box in zip(plate.feature_polys, plate._feature_boxes):
+            for f_edges, box in feat_edges:
                 if not _line_misses_box(p, v, box):
-                    holes += _polygon_line_intervals(poly, p, v)
+                    holes += _edge_line_intervals(f_edges, p, v)
     else:
         edges, feats = features
         ivs = _edge_line_intervals(edges, p, v)
@@ -1565,6 +1727,7 @@ def find_near_misses(design, plates, tol=TOL, near=NEAR_MISS):
     doors = {j['a'] for j in design['joints'] if j['type'] == 'hinge'}
     ids = sorted(plates)
     boxes = {i: plates[i].world_aabb() for i in ids}
+    box_list = [boxes[i] for i in ids]
     out = []
     for x, y in G.near_pairs([boxes[i] for i in ids], near):
         p, q = plates[ids[x]], plates[ids[y]]

@@ -604,22 +604,43 @@ export const PhysicalValidator = {
   audit3DSpatialCollisions(model, partGeoMap, partAABBMap, thickness) {
     const issues = [];
     const parts = model.parts || [];
+    if (parts.length < 2) return issues;
 
-    // Precompute 3D OBB for each part
+    // Precompute 3D OBB for each part lazily (only if broad-phase AABBs overlap)
     const partOBBMap = new Map();
-    parts.forEach(part => {
-      const geo = partGeoMap.get(part.id);
-      partOBBMap.set(part.id, ConnectorStandards.computePartOBB(part, geo, thickness));
-    });
+    const getOBB = (part) => {
+      let obb = partOBBMap.get(part.id);
+      if (!obb) {
+        obb = ConnectorStandards.computePartOBB(part, partGeoMap.get(part.id), thickness);
+        partOBBMap.set(part.id, obb);
+      }
+      return obb;
+    };
 
+    // Pre-index declared joints by sorted part-pair key so inner checks are O(1)
+    const jointPairMap = new Map();
+    for (const j of (model.joints || [])) {
+      const a = j.sourcePart || j.connectorPartId;
+      const b = j.targetPart || j.receiverPartId;
+      if (!a || !b) continue;
+      const key = a < b ? `${a}\0${b}` : `${b}\0${a}`;
+      if (!jointPairMap.has(key)) jointPairMap.set(key, []);
+      jointPairMap.get(key).push(j);
+    }
+
+    // Sweep-and-prune broad phase along X axis instead of O(N^2) all-pairs
+    const indexed = [];
     for (let i = 0; i < parts.length; i++) {
-      for (let j = i + 1; j < parts.length; j++) {
-        const partA = parts[i];
-        const partB = parts[j];
+      const aabb = partAABBMap.get(parts[i].id);
+      if (aabb) indexed.push({ i, part: parts[i], aabb });
+    }
+    indexed.sort((a, b) => a.aabb.min[0] - b.aabb.min[0]);
 
-        const aabbA = partAABBMap.get(partA.id);
-        const aabbB = partAABBMap.get(partB.id);
-        if (!aabbA || !aabbB) continue;
+    for (let p = 0; p < indexed.length; p++) {
+      const { part: partA, aabb: aabbA } = indexed[p];
+      for (let q = p + 1; q < indexed.length; q++) {
+        const { part: partB, aabb: aabbB } = indexed[q];
+        if (aabbB.min[0] >= aabbA.max[0] - 0.05) break;
 
         // Broad phase: Check AABB overlap
         const overlapX = Math.min(aabbA.max[0], aabbB.max[0]) - Math.max(aabbA.min[0], aabbB.min[0]);
@@ -632,8 +653,8 @@ export const PhysicalValidator = {
         }
 
         // Narrow phase: 3D Oriented Bounding Box Separating Axis Theorem (SAT)
-        const obbA = partOBBMap.get(partA.id);
-        const obbB = partOBBMap.get(partB.id);
+        const obbA = getOBB(partA);
+        const obbB = getOBB(partB);
         const sat = ConnectorStandards.testOBBOverlap(obbA, obbB);
 
         // If SAT proves separation (e.g. rotated roofs with overlapping AABBs but separated solids), PASS!
@@ -695,14 +716,11 @@ export const PhysicalValidator = {
         }
 
         // Check if partA and partB have an intended connection
-        const hasConnection = (partA.connections || []).some(c => (typeof c === 'string' ? c : (c.partId || c.targetPartId)) === partB.id) ||
-                              (partB.connections || []).some(c => (typeof c === 'string' ? c : (c.partId || c.targetPartId)) === partA.id) ||
-                              (model.joints || []).some(j =>
-                                (j.sourcePart === partA.id && j.targetPart === partB.id) ||
-                                (j.sourcePart === partB.id && j.targetPart === partA.id) ||
-                                (j.connectorPartId === partA.id && j.receiverPartId === partB.id) ||
-                                (j.connectorPartId === partB.id && j.receiverPartId === partA.id)
-                              );
+        const pairKey = partA.id < partB.id ? `${partA.id}\0${partB.id}` : `${partB.id}\0${partA.id}`;
+        const relevantJoints = jointPairMap.get(pairKey) || [];
+        const hasConnection = relevantJoints.length > 0 ||
+                              (partA.connections || []).some(c => (typeof c === 'string' ? c : (c.partId || c.targetPartId)) === partB.id) ||
+                              (partB.connections || []).some(c => (typeof c === 'string' ? c : (c.partId || c.targetPartId)) === partA.id);
 
         if (hasConnection) {
           // Check for half-lap / cross-halving collision (crossing longitudinal spine and transverse bulkhead)
@@ -728,13 +746,6 @@ export const PhysicalValidator = {
           }
 
           // LOCALIZED JOINT COLLISION EXEMPTION (Requirement 4)
-          // Find all declared joints between partA and partB
-          const relevantJoints = (model.joints || []).filter(j => 
-            (j.sourcePart === partA.id && j.targetPart === partB.id) ||
-            (j.sourcePart === partB.id && j.targetPart === partA.id) ||
-            (j.connectorPartId === partA.id && j.receiverPartId === partB.id) ||
-            (j.connectorPartId === partB.id && j.receiverPartId === partA.id)
-          );
 
           const jointLoci = [];
           relevantJoints.forEach(j => {

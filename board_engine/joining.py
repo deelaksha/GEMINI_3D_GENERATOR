@@ -32,8 +32,9 @@ def _issue_key(i):
     return (i['code'], tuple(sorted(i.get('components', []))), i.get('feature'), i.get('joint'), loc)
 
 
-def apply_repair(design, repair):
-    comp = find_component(design, repair['component'])
+def apply_repair(design, repair, comp=None):
+    if comp is None:
+        comp = find_component(design, repair['component'])
     feat = copy.deepcopy(repair['feature'])
     if repair['action'] == 'create_slot':
         existing = {f['id'] for f in comp['features']}

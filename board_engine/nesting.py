@@ -112,7 +112,6 @@ class _MaxRects:
             if y + h < fy + fh:
                 split.append(len(new))
                 new.append((fx, y + h, fw, fy + fh - y - h))
-
         def inside(i, j):
             r, o = new[i], new[j]
             return (j != i and r[0] >= o[0] - 1e-9 and r[1] >= o[1] - 1e-9 and r[0] + r[2] <= o[0] + o[2] + 1e-9
@@ -188,9 +187,11 @@ def nest(design, opts=None):
         # nothing left over, the remaining orders can only tie, and ties keep the first - stop there
         bound = math.ceil(sum(min((w + sp) * (h + sp) for _r, w, h, _x, _y in it[1]) for it in groups[key])
                           / ((ux1 - ux0 + sp) * (uy1 - uy0 + sp)) - 1e-9)
-        for order in _ORDERS:
+        orders = _ORDERS[:1] if len(groups[key]) > 1000 else _ORDERS[:2] if len(groups[key]) > 400 else _ORDERS
+        rules = ('bssf',) if len(groups[key]) > 400 else ('bssf', 'baf')
+        for order in orders:
             items = sorted(groups[key], key=order)
-            for rule in ('bssf', 'baf'):
+            for rule in rules:
                 packed = _pack(items, (ux0, uy0, ux1, uy1), sp, rule)
                 if best is None or (len(packed[2]), packed[0]) < (len(best[2]), best[0]):
                     best = packed            # fewer parts left over, then fewer sheets; ties keep the first
@@ -430,10 +431,10 @@ def _pack(items, usable, sp, rule):
     return len(bins), placed, failed
 
 
-def placed_geometry(design, placement):
+def placed_geometry(design, placement, comp=None):
     """Cut outline + feature polygons of a placed part, in sheet coordinates."""
     from .model import find_component
-    comp = find_component(design, placement['id'])
+    comp = comp if comp is not None else find_component(design, placement['id'])
     pl = Plate(design, comp)
     tf = lambda p: transform_point(p, placement['rotation'], placement['tx'], placement['ty'])
     return {'outline': [tf(p) for p in pl.cut],
@@ -452,18 +453,19 @@ def verify_nesting(design, report):
         issues.append({'code': 'SPACING_BELOW_KERF', 'severity': 'error', 'components': [],
                        'message': f"Part spacing {sp:g} mm is less than the {kerf:g} mm kerf: neighbouring cuts "
                                   f"would eat into each other's parts. Use spacing >= {kerf:g} mm."})
-    from .model import find_component
+    comp_by_id = {c['id']: c for c in design['components']}
     stock_of = {s['index']: s['stock'] for s in report.get('sheets', [])}
     for p in report['placements']:
         st = stock_of.get(p['sheet'])
-        key = stock_key(design, find_component(design, p['id']))
+        key = stock_key(design, comp_by_id.get(p['id']))
         if st is not None and (st['material'], st['type'], st['thickness']) + ((st['color'],) if 'color' in st else ()) != key:
             issues.append({'code': 'MIXED_STOCK_ON_SHEET', 'severity': 'error', 'components': [p['id']],
                            'message': f"'{p['id']}' ({key[0]}, {key[2]:g} mm) is placed on sheet {p['sheet'] + 1} "
                                       f"of {st['material']} {st['thickness']:g} mm."})
-    geo = {p['id']: placed_geometry(design, p)['outline'] for p in report['placements']}
+    geo = {p['id']: placed_geometry(design, p, comp=comp_by_id.get(p['id']))['outline'] for p in report['placements']}
+    boxes = {pid: G.bbox(poly) for pid, poly in geo.items()}
     for p in report['placements']:
-        x0, y0, x1, y1 = G.bbox(geo[p['id']])
+        x0, y0, x1, y1 = boxes[p['id']]
         if x0 < ux0 - 1e-6 or y0 < uy0 - 1e-6 or x1 > ux1 + 1e-6 or y1 > uy1 + 1e-6:
             issues.append({'code': 'OUTSIDE_USABLE_AREA', 'severity': 'error', 'components': [p['id']],
                            'message': f"'{p['id']}' extends outside the usable sheet area."})
@@ -471,11 +473,12 @@ def verify_nesting(design, report):
     for p in report['placements']:
         by_sheet.setdefault(p['sheet'], []).append(p['id'])
     for si, ids in by_sheet.items():
-        boxes = [G.bbox(geo[i]) for i in ids]
-        for i, j in G.near_pairs([((x0, y0), (x1, y1)) for x0, y0, x1, y1 in boxes], sp):
+        for i, j in G.near_pairs([((boxes[pid][0], boxes[pid][1]), (boxes[pid][2], boxes[pid][3])) for pid in ids], sp):
             a, b = geo[ids[i]], geo[ids[j]]
-            ba, bb = G.bbox(a), G.bbox(b)
-            if ba[0] - sp > bb[2] or bb[0] - sp > ba[2] or ba[1] - sp > bb[3] or bb[1] - sp > ba[3]:
+            ba, bb = boxes[ids[i]], boxes[ids[j]]
+            dx = max(0.0, ba[0] - bb[2], bb[0] - ba[2])
+            dy = max(0.0, ba[1] - bb[3], bb[1] - ba[3])
+            if dx * dx + dy * dy >= (sp - 1e-3) ** 2:
                 continue
             if G.polygons_overlap(a, b):
                 issues.append({'code': 'NESTING_OVERLAP', 'severity': 'error', 'components': [ids[i], ids[j]],

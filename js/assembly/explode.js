@@ -19,5 +19,6 @@ export const ExplodeEngine = {
       group.position.y = basePos[1] + ev[1] * factor;
       group.position.z = basePos[2] + ev[2] * factor;
     });
+    if (meshMap._engine) meshMap._engine.syncBatched();
   }
 };

@@ -79,10 +79,14 @@ def model3d(design, report=None):
     }
 
 
-def production_package(design, opts=None):
+def production_package(design, opts=None, validation=None, plates=None, support=None, contacts=None):
     """Validate -> nest -> cut paths. The booklet/exports are rendered from this package."""
     opts = dict(opts or {})
-    report = validate_design(design)
+    report = validation or validate_design(design)
+    from .manufacturing import find_contacts
+    from .model import build_plates
+    plates = plates if plates is not None else build_plates(design)
+    contacts = contacts if contacts is not None else find_contacts(design, plates)
     nest_opts = {k: opts[k] for k in ('preset', 'width', 'height', 'orientation', 'margin', 'spacing',
                                       'rotation') if k in opts}
     # The printed title strip (scale bar + sheet info) lives below the usable area
@@ -92,8 +96,9 @@ def production_package(design, opts=None):
                              shared_edges=bool(opts.get('shared_edges', design['sheet'].get('shared_edges', False))),
                              include_labels=opts.get('labels', True))
     # Geometry can be valid and still not be makeable: fasteners, drilling, assembly order, stock limits
-    mfg = manufacturing_report(design, compensate_kerf=bool(opts.get('compensate_kerf', False)))
-    support = support_report(design)     # a board that nothing holds must never reach the cutting files
+    mfg = manufacturing_report(design, compensate_kerf=bool(opts.get('compensate_kerf', False)),
+                               validation=report, plates=plates, contacts=contacts)
+    support = support or support_report(design, plates=plates, contacts=contacts)     # a board that nothing holds must never reach the cutting files
     blocking = [i for i in report['issues'] if i['severity'] == 'error'] + \
         [i for i in nesting['issues'] if i['severity'] == 'error'] + cut['issues'] + \
         [dict(u, severity='error') for u in nesting['unplaced']] + \
@@ -101,7 +106,7 @@ def production_package(design, opts=None):
         [i for i in support['issues'] if i['severity'] == 'error'] + \
         [dict(i, severity='error') for i in report['issues'] if i['code'] == 'JOINT_NOT_JOINED']   # a connection that failed / broke
     return {'design': design, 'validation': report, 'nesting': nesting, 'cut': cut, 'manufacturing': mfg, 'support': support,
-            'cut_list': cut_list(design, mfg), 'ready_for_production': not blocking, 'blocking_issues': blocking}
+            'cut_list': cut_list(design, mfg, plates=plates), 'ready_for_production': not blocking, 'blocking_issues': blocking}
 
 
 def export(pkg, fmt, sheet=None, paper='A4'):

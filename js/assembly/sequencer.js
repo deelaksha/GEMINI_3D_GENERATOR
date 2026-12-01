@@ -11,6 +11,7 @@ export const AssemblySequencer = {
       if (!group) return;
       group.visible = activeStep === 0 ? true : (part.step <= activeStep);
     });
+    if (meshMap._engine) meshMap._engine.syncBatched();
   },
 
   nextStep(totalSteps) {

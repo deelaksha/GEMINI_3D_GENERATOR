@@ -270,9 +270,10 @@ function renderSidebar() {
   if (!m) { $('#tree').innerHTML = $('#joint-list').innerHTML = '<div class="empty">No design open.</div>'; return; }
 
   if (S.sideTab === 'parts') {
+    const filtered = m.components.filter((c) => !q || c.id.toLowerCase().includes(q) || (c.name || '').toLowerCase().includes(q));
+    const capped = filtered.slice(0, 300);
     const groups = {};
-    m.components.filter((c) => !q || c.id.toLowerCase().includes(q) || (c.name || '').toLowerCase().includes(q))
-      .forEach((c) => (groups[c.group] ||= []).push(c));
+    capped.forEach((c) => (groups[c.group] ||= []).push(c));
     $('#tree').innerHTML = Object.entries(groups).map(([g, cs]) => `
       <div class="group${S.collapsed.has(g) && !q ? ' collapsed' : ''}" data-group="${esc(g)}">
         <button class="group-title">${icon('chev')}${esc(g)}<span class="n">${cs.length}</span></button>
@@ -280,7 +281,9 @@ function renderSidebar() {
           <div class="item${c.id === S.selected ? ' sel' : ''}" data-id="${esc(c.id)}" title="${esc(c.name)}">
             <span class="dot ${c.state}"></span><span class="name">${esc(c.id)}</span>
             <span class="meta">${fmt(c.cut_size.length, 0)}×${fmt(c.cut_size.width, 0)}</span></div>`).join('')}</div>
-      </div>`).join('') || `<div class="empty">${m.components.length ? 'No parts match.' : 'This design has no parts yet.'}</div>`;
+      </div>`).join('')
+      + (filtered.length > 300 ? `<div class="empty">Showing 300 of ${filtered.length} parts — use the filter above to find others.</div>` : '')
+      || `<div class="empty">${m.components.length ? 'No parts match.' : 'This design has no parts yet.'}</div>`;
     $$('#tree .item').forEach((n) => (n.onclick = () => select(n.dataset.id, 'tree')));
     $$('#tree .group-title').forEach((b) => (b.onclick = () => {
       const g = b.parentElement.dataset.group;
@@ -288,13 +291,16 @@ function renderSidebar() {
       b.parentElement.classList.toggle('collapsed');
     }));
   } else {
-    const js = m.joints.filter((j) => !q || [j.id, j.a, j.b, j.type].some((x) => String(x).toLowerCase().includes(q)));
+    const filteredJ = m.joints.filter((j) => !q || [j.id, j.a, j.b, j.type].some((x) => String(x).toLowerCase().includes(q)));
+    const js = filteredJ.slice(0, 300);
     $('#joint-list').innerHTML = js.map((j) => {
       const cls = j.status !== 'joined' ? 'cut' : jointBroken(j.id) ? 'error' : 'joined';
       return `<div class="item" data-a="${esc(j.a)}" title="${esc(j.a)} → ${esc(j.b)} (${esc(j.status || 'not joined')})">
         <span class="dot ${cls}"></span><span class="name mono" style="font-size:12px">${esc(j.id)}</span>
         <span class="meta">${esc(j.type.replace('_', ' '))}</span></div>`;
-    }).join('') || `<div class="empty">${m.joints.length ? 'No joints match.' : 'No joints yet.'}</div>`;
+    }).join('')
+      + (filteredJ.length > 300 ? `<div class="empty">Showing 300 of ${filteredJ.length} joints — use the filter above to find others.</div>` : '')
+      || `<div class="empty">${m.joints.length ? 'No joints match.' : 'No joints yet.'}</div>`;
     $$('#joint-list .item').forEach((n) => (n.onclick = () => select(n.dataset.a, 'tree')));
   }
 }

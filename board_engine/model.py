@@ -698,6 +698,14 @@ class Plate:
                          tuple(tuple(map(tuple, poly)) for _f, poly in self.feature_polys))
         return self._sig
 
+    def shape_signature(self):
+        """Translation-invariant geometry key for interference caching across identical placed modules."""
+        if getattr(self, '_shape_sig', None) is None:
+            self._shape_sig = (self.t, tuple(self.comp['placement']['rotation']),
+                               tuple(map(tuple, self.cut)),
+                               tuple(tuple(map(tuple, poly)) for _f, poly in self.feature_polys))
+        return self._shape_sig
+
     def world_aabb(self):
         if self._aabb is None:
             x0, y0, x1, y1 = self.bbox2d

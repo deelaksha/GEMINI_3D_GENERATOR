@@ -7,6 +7,39 @@
 
 const STATE_EDGE = { joined: 0x3b2a18, cut: 0xf2a93b, error: 0xf0535b };
 const SELECT_EDGE = 0x7fb2ff;
+const BATCH_THRESHOLD = 300;
+
+const BATCH_SOLID_VS = `
+attribute vec3 aOffset; attribute vec3 aColor; attribute float aHi;
+varying vec3 vNormal; varying vec3 vColor; varying float vHi;
+void main() {
+  vNormal = normalize(normalMatrix * normal);
+  vColor = aColor;
+  vHi = aHi;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position + aOffset, 1.0);
+}`;
+const BATCH_SOLID_FS = `
+varying vec3 vNormal; varying vec3 vColor; varying float vHi;
+void main() {
+  vec3 n = normalize(vNormal);
+  float hemi = 0.55 + 0.30 * n.y;
+  float sun = 0.45 * max(dot(n, normalize(vec3(0.45, 0.80, 0.35))), 0.0);
+  vec3 c = vColor * min(hemi + sun, 1.15);
+  if (vHi > 2.5) c = mix(c, vec3(0.85, 0.18, 0.22), 0.42);
+  else if (vHi > 1.5) c = mix(c, vec3(0.06, 0.46, 0.43), 0.42);
+  else if (vHi > 0.5) c = mix(c, vec3(0.11, 0.31, 0.85), 0.45);
+  gl_FragColor = vec4(c, 1.0);
+}`;
+const BATCH_LINE_VS = `
+attribute vec3 aOffset; attribute vec3 aColor;
+varying vec3 vColor;
+void main() {
+  vColor = aColor;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position + aOffset, 1.0);
+}`;
+const BATCH_LINE_FS = `
+varying vec3 vColor; uniform float uOpacity;
+void main() { gl_FragColor = vec4(vColor, uOpacity); }`;
 
 function woodTexture(base = '#d9b98b', seed = 1) {
   const c = document.createElement('canvas');
@@ -151,8 +184,14 @@ export class Viewport3D {
     this.root = new THREE.Group();
     this.scene.add(this.root);
     this.faceTex = woodTexture();
+    this.faceTex.repeat.set(1 / 160, 1 / 160);
     this.sailTex = woodTexture('#efe8dc', 7);
+    this.sailTex.repeat.set(1 / 160, 1 / 160);
     this.edgeTex = plyEdgeTexture();
+    this._edgeTexCache = new Map();
+    this._matCache = new Map();
+    this._batched = null;
+    this._needsRender = true;
     this.raycaster = new THREE.Raycaster();
     this.links = new THREE.Group();   // joint lines of the board that is pulled out
     this.links.renderOrder = 10;
@@ -162,6 +201,7 @@ export class Viewport3D {
     this.info.hidden = true;
     container.appendChild(this.info);
 
+    this.controls.addEventListener('change', () => this.requestRender());
     this._bindPointer();
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
@@ -171,13 +211,21 @@ export class Viewport3D {
     this.controls.addEventListener('change', () => { this._dirty = true; });
     const loop = () => {
       requestAnimationFrame(loop);
-      if (this.controls.update()) this._dirty = true;      // still gliding (damping)
-      if (this.playing) this._motionTick(performance.now());
-      if (!this._dirty) return;
-      this._dirty = false;
-      r.render(this.scene, this.camera);
+      const moved = this.controls.update();
+      if (moved) this._dirty = true;
+      if (this.playing) { this._motionTick(performance.now()); this._dirty = true; }
+      if (this._dirty || this._needsRender || !this.root.visible) {
+        this._dirty = false;
+        this._needsRender = false;
+        r.render(this.scene, this.camera);
+      }
     };
     loop();
+  }
+
+  requestRender() {
+    this._dirty = true;
+    this._needsRender = true;
   }
 
   resize() {
@@ -185,10 +233,11 @@ export class Viewport3D {
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.requestRender();
   }
 
   /** Painted finish (colouring on): one material per face - front (+z), back (-z), edges. */
-  _paint(geo, colors) {
+  _paint(geo, colors, state = 'normal') {
     const pos = geo.attributes.position, nrm = geo.attributes.normal;
     geo.clearGroups();
     let start = 0, cur = -1;
@@ -202,9 +251,16 @@ export class Viewport3D {
       }
     }
     if (cur >= 0) geo.addGroup(start, pos.count - start, cur);
-    // the renderer shades in linear light and outputs sRGB: convert so a paint colour shows as its own hex value
-    return ['front', 'back', 'edges'].map((k) => new THREE.MeshStandardMaterial({
-      color: new THREE.Color(colors[k]).convertSRGBToLinear(), roughness: 0.62, metalness: 0 }));
+    const key = `paint:${colors.front}|${colors.back}|${colors.edges}|${state}`;
+    if (!this._matCache.has(key)) {
+      const em = state === 'sel' ? 0x1d4ed8 : state === 'partner' ? 0x0f766e : state === 'error' ? 0x5a0d10 : 0x000000;
+      const ei = state === 'sel' ? 0.32 : state === 'partner' ? 0.35 : state === 'error' ? 0.25 : 0;
+      // the renderer shades in linear light and outputs sRGB: convert so a paint colour shows as its own hex value
+      this._matCache.set(key, ['front', 'back', 'edges'].map((k) => new THREE.MeshStandardMaterial({
+        color: new THREE.Color(colors[k]).convertSRGBToLinear(), roughness: 0.62, metalness: 0,
+        emissive: new THREE.Color(em), emissiveIntensity: ei })));
+    }
+    return this._matCache.get(key);
   }
 
   /** Printed decals (colouring on): each decorated face gets its own texture - the face colour with the artwork drawn
@@ -212,7 +268,7 @@ export class Viewport3D {
   _decalMaterials(geo, comp) {
     const NATURAL = '#d9b98b';
     const colors = comp.colors || { front: NATURAL, back: NATURAL, edges: NATURAL };
-    const mats = this._paint(geo, colors);                    // front (+z), back, edges
+    const mats = this._paint(geo, colors).map((m) => m.clone()); // isolated per decal board so map mutations stay local
     const pts = comp.cut_outline || comp.outline;
     const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
     const x0 = Math.min(...xs), y0 = Math.min(...ys);
@@ -257,25 +313,37 @@ export class Viewport3D {
     return mats;
   }
 
-  _materials(comp) {
+  _materials(comp, state = 'normal') {
     const t = comp.thickness;
     const light = comp.color && parseInt(comp.color.slice(1), 16) > 0xd8d8d8;
-    // textures are shared (one per finish and thickness): a copy per board meant thousands of texture uploads
-    const map = this._sharedMap(light ? 'sail' : 'face', () => {
-      const m = (light ? this.sailTex : this.faceTex).clone();
-      m.repeat.set(1 / 160, 1 / 160);
-      return m;
-    });
-    const face = new THREE.MeshStandardMaterial({ map, roughness: 0.78, metalness: 0,
-      color: new THREE.Color(light ? '#ffffff' : '#ffffff') });
-    const edgeMap = this._sharedMap(`edge:${t}`, () => {
-      const m = this.edgeTex.clone();
-      m.repeat.set(1 / 30, 1 / t);
-      return m;
-    });
-    const side = new THREE.MeshStandardMaterial({ map: edgeMap, roughness: 0.9, metalness: 0,
-      color: new THREE.Color(light ? '#f2ede4' : '#ffffff') });
-    return [face, side];
+    const key = `wood:${light ? 'L' : 'D'}:${t}:${state}`;
+    if (!this._matCache.has(key)) {
+      const em = state === 'sel' ? 0x1d4ed8 : state === 'partner' ? 0x0f766e : state === 'error' ? 0x5a0d10 : 0x000000;
+      const ei = state === 'sel' ? 0.32 : state === 'partner' ? 0.35 : state === 'error' ? 0.25 : 0;
+      const map = light ? this.sailTex : this.faceTex;
+      if (!this._edgeTexCache.has(t)) {
+        const emap = this.edgeTex.clone();
+        emap.needsUpdate = true;
+        emap.repeat.set(1 / 30, 1 / t);
+        this._edgeTexCache.set(t, emap);
+      }
+      const edgeMap = this._edgeTexCache.get(t);
+      const face = new THREE.MeshStandardMaterial({ map, roughness: 0.78, metalness: 0,
+        color: new THREE.Color('#ffffff'), emissive: new THREE.Color(em), emissiveIntensity: ei });
+      const side = new THREE.MeshStandardMaterial({ map: edgeMap, roughness: 0.9, metalness: 0,
+        color: new THREE.Color(light ? '#f2ede4' : '#ffffff'), emissive: new THREE.Color(em), emissiveIntensity: ei });
+      this._matCache.set(key, [face, side]);
+    }
+    return this._matCache.get(key);
+  }
+
+  _disposeBatched() {
+    if (!this._batched) return;
+    this._batched.mesh.geometry.dispose();
+    this._batched.mesh.material.dispose();
+    this._batched.lines.geometry.dispose();
+    this._batched.lines.material.dispose();
+    this._batched = null;
   }
 
   _sharedMap(key, make) {
@@ -290,13 +358,17 @@ export class Viewport3D {
 
   load(model) {
     for (const it of this.items.values()) {
-      it.mesh.geometry.dispose();
-      it.mesh.material.forEach((m) => { if (m.map?.name === 'decal') m.map.dispose(); m.dispose(); });  // shared textures stay
-      it.edges.geometry.dispose();
-      it.edges.material.dispose();
+      if (it.mesh) {
+        it.mesh.geometry.dispose();
+        if (it.hasDecals && Array.isArray(it.mesh.material)) {
+          it.mesh.material.forEach((m) => { if (m.map?.name === 'decal') m.map.dispose(); m.dispose(); });
+        }
+      }
+      if (it.edges) { it.edges.geometry.dispose(); it.edges.material.dispose(); }
       it.marks?.forEach((m) => { m.geometry.dispose(); m.material.dispose(); });
       if (it.pull.lengthSq() > 0) this.pulled.set(it.comp.id, it.pull.clone());
     }
+    this._disposeBatched();
     this.root.clear();
     this.items.clear();
     this.model = model;
@@ -305,35 +377,143 @@ export class Viewport3D {
     const c = model.bounds.center;
     this.center = new THREE.Vector3(...c);
 
-    const shadows = model.components.length <= 4000;      // a shadow pass doubles the drawing of a huge model
-    for (const comp of model.components) {
-      const geo = new THREE.ExtrudeGeometry(shapeFromComponent(comp), { depth: comp.thickness, bevelEnabled: false, curveSegments: 32 });
-      geo.translate(0, 0, -comp.thickness / 2);
-      const mesh = new THREE.Mesh(geo, comp.decals?.length ? this._decalMaterials(geo, comp)
-        : comp.colors ? this._paint(geo, comp.colors) : this._materials(comp));
-      mesh.castShadow = mesh.receiveShadow = shadows;
-      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25),
-        new THREE.LineBasicMaterial({ color: STATE_EDGE[comp.state] || STATE_EDGE.joined, transparent: true, opacity: 0.7 }));
-      const inner = new THREE.Group();
-      inner.matrixAutoUpdate = false;
-      inner.matrix.fromArray(comp.matrix_world);
-      inner.add(mesh, edges);
-      const marks = marksFromComponent(comp);
-      if (marks.length) inner.add(...marks);
-      const outer = new THREE.Group();
-      outer.add(inner);
-      outer.userData.id = comp.id;
-      mesh.userData.id = comp.id;
-      this.root.add(outer);
-      const wc = new THREE.Vector3(...comp.world_bounds.min).add(new THREE.Vector3(...comp.world_bounds.max)).multiplyScalar(0.5);
-      this.items.set(comp.id, { comp, mesh, edges, marks, outer, dir: wc.sub(this.center), base: new THREE.Vector3(),
-        pull: (this.pulled.get(comp.id) || new THREE.Vector3()).clone(), matrix: inner.matrix.clone() });
+    const large = model.components.length > BATCH_THRESHOLD && !this.motions.length;
+    this.sun.castShadow = !large;
+    this.ground.visible = !large;
+
+    if (large) {
+      this._loadBatched(model);
+    } else {
+      for (const comp of model.components) {
+        const geo = new THREE.ExtrudeGeometry(shapeFromComponent(comp), { depth: comp.thickness, bevelEnabled: false, curveSegments: 24 });
+        geo.translate(0, 0, -comp.thickness / 2);
+        const initState = comp.state === 'error' ? 'error' : 'normal';
+        const hasDecals = !!comp.decals?.length;
+        const mesh = new THREE.Mesh(geo, hasDecals ? this._decalMaterials(geo, comp)
+          : comp.colors ? this._paint(geo, comp.colors, initState) : this._materials(comp, initState));
+        mesh.castShadow = mesh.receiveShadow = true;
+        const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25),
+          new THREE.LineBasicMaterial({ color: STATE_EDGE[comp.state] || STATE_EDGE.joined, transparent: true, opacity: 0.7 }));
+        const inner = new THREE.Group();
+        inner.matrixAutoUpdate = false;
+        inner.matrix.fromArray(comp.matrix_world);
+        inner.add(mesh, edges);
+        const marks = marksFromComponent(comp);
+        if (marks.length) inner.add(...marks);
+        const outer = new THREE.Group();
+        outer.add(inner);
+        outer.userData.id = comp.id;
+        mesh.userData.id = comp.id;
+        this.root.add(outer);
+        const wc = new THREE.Vector3(...comp.world_bounds.min).add(new THREE.Vector3(...comp.world_bounds.max)).multiplyScalar(0.5);
+        this.items.set(comp.id, { comp, mesh, edges, marks, hasDecals, outer, dir: wc.sub(this.center), base: new THREE.Vector3(),
+          pull: (this.pulled.get(comp.id) || new THREE.Vector3()).clone(), matrix: inner.matrix.clone() });
+      }
     }
     this.pulled.clear();
     this.jointPts = (model.joints || []).filter((j) => this.items.has(j.a) && this.items.has(j.b)).map((j) => ({ j, p: this._jointPoint(j) }));
     this._stage(model.bounds);
     this.setExplode(this.explode);
     this.setSelected(this.selected);
+    this.requestRender();
+  }
+
+  _loadBatched(model) {
+    const parts = [];
+    const m4 = new THREE.Matrix4();
+    const curveSegments = model.components.length > 1000 ? 3 : 4;
+    for (const comp of model.components) {
+      let geo, edges;
+      try {
+        geo = new THREE.ExtrudeGeometry(shapeFromComponent(comp), { depth: comp.thickness, bevelEnabled: false, curveSegments });
+        geo.translate(0, 0, -comp.thickness / 2);
+        geo.applyMatrix4(m4.fromArray(comp.matrix_world));
+        edges = new THREE.EdgesGeometry(geo, 25);
+      } catch (e) {
+        continue;
+      }
+      const pos = geo.attributes.position.array;
+      const nrm = geo.attributes.normal.array;
+      const line = edges.attributes.position.array;
+      const colHex = comp.colors?.front || comp.color || '#d9b98b';
+      const col = new THREE.Color(colHex);
+      if (comp.colors) col.convertSRGBToLinear();
+      const edgeCol = new THREE.Color(STATE_EDGE[comp.state] || STATE_EDGE.joined);
+      const wc = new THREE.Vector3(...comp.world_bounds.min).add(new THREE.Vector3(...comp.world_bounds.max)).multiplyScalar(0.5);
+      const matrix = new THREE.Matrix4().fromArray(comp.matrix_world);
+      parts.push({ comp, pos, nrm, line, col, edgeCol, dir: wc.sub(this.center), matrix });
+      geo.dispose();
+      edges.dispose();
+    }
+    const nS = parts.reduce((n, p) => n + p.pos.length / 3, 0);
+    const nL = parts.reduce((n, p) => n + p.line.length / 3, 0);
+    const sPos = new Float32Array(nS * 3), sNrm = new Float32Array(nS * 3), sCol = new Float32Array(nS * 3);
+    const sOff = new Float32Array(nS * 3), sHi = new Float32Array(nS);
+    const lPos = new Float32Array(nL * 3), lOff = new Float32Array(nL * 3), lCol = new Float32Array(nL * 3);
+    const ranges = [];
+    let vs = 0, vl = 0;
+    for (const p of parts) {
+      const ns = p.pos.length / 3, nl = p.line.length / 3;
+      sPos.set(p.pos, vs * 3);
+      sNrm.set(p.nrm, vs * 3);
+      lPos.set(p.line, vl * 3);
+      const hiVal = p.comp.state === 'error' ? 3.0 : 0.0;
+      for (let i = vs; i < vs + ns; i++) {
+        sCol[i * 3] = p.col.r; sCol[i * 3 + 1] = p.col.g; sCol[i * 3 + 2] = p.col.b;
+        sHi[i] = hiVal;
+      }
+      for (let i = vl; i < vl + nl; i++) {
+        lCol[i * 3] = p.edgeCol.r; lCol[i * 3 + 1] = p.edgeCol.g; lCol[i * 3 + 2] = p.edgeCol.b;
+      }
+      ranges.push({ start: vs, end: vs + ns, id: p.comp.id });
+      this.items.set(p.comp.id, {
+        comp: p.comp, dir: p.dir, base: new THREE.Vector3(),
+        pull: (this.pulled.get(p.comp.id) || new THREE.Vector3()).clone(),
+        matrix: p.matrix, solidRange: [vs, ns], lineRange: [vl, nl]
+      });
+      vs += ns; vl += nl;
+    }
+    const solidGeo = new THREE.BufferGeometry();
+    solidGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+    solidGeo.setAttribute('normal', new THREE.BufferAttribute(sNrm, 3));
+    solidGeo.setAttribute('aColor', new THREE.BufferAttribute(sCol, 3));
+    const sOffAttr = new THREE.BufferAttribute(sOff, 3).setUsage(THREE.DynamicDrawUsage);
+    const sHiAttr = new THREE.BufferAttribute(sHi, 1).setUsage(THREE.DynamicDrawUsage);
+    solidGeo.setAttribute('aOffset', sOffAttr);
+    solidGeo.setAttribute('aHi', sHiAttr);
+    const solidMat = new THREE.ShaderMaterial({ vertexShader: BATCH_SOLID_VS, fragmentShader: BATCH_SOLID_FS });
+    const mesh = new THREE.Mesh(solidGeo, solidMat);
+    mesh.frustumCulled = false;
+
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.BufferAttribute(lPos, 3));
+    const lOffAttr = new THREE.BufferAttribute(lOff, 3).setUsage(THREE.DynamicDrawUsage);
+    const lColAttr = new THREE.BufferAttribute(lCol, 3).setUsage(THREE.DynamicDrawUsage);
+    lineGeo.setAttribute('aOffset', lOffAttr);
+    lineGeo.setAttribute('aColor', lColAttr);
+    const lineMat = new THREE.ShaderMaterial({
+      uniforms: { uOpacity: { value: 0.7 } },
+      vertexShader: BATCH_LINE_VS, fragmentShader: BATCH_LINE_FS, transparent: true
+    });
+    const lines = new THREE.LineSegments(lineGeo, lineMat);
+    lines.visible = this.showEdges;
+    lines.frustumCulled = false;
+
+    this.root.add(mesh, lines);
+    this._batched = { mesh, lines, sOffAttr, sHiAttr, lOffAttr, lColAttr, ranges };
+  }
+
+  _syncBatchedOffsets(items = this.items.values()) {
+    if (!this._batched) return;
+    const sArr = this._batched.sOffAttr.array, lArr = this._batched.lOffAttr.array;
+    for (const it of items) {
+      const ox = it.base.x + it.pull.x, oy = it.base.y + it.pull.y, oz = it.base.z + it.pull.z;
+      const [ss, sn] = it.solidRange, [ls, ln] = it.lineRange;
+      for (let i = ss * 3; i < (ss + sn) * 3; i += 3) { sArr[i] = ox; sArr[i + 1] = oy; sArr[i + 2] = oz; }
+      for (let i = ls * 3; i < (ls + ln) * 3; i += 3) { lArr[i] = ox; lArr[i + 1] = oy; lArr[i + 2] = oz; }
+    }
+    this._batched.sOffAttr.needsUpdate = true;
+    this._batched.lOffAttr.needsUpdate = true;
   }
 
   _stage(b) {
@@ -377,6 +557,7 @@ export class Viewport3D {
     this.camera.far = r * 50;
     this.camera.updateProjectionMatrix();
     this.controls.update();
+    this.requestRender();
   }
 
   /** JPEG data URLs of the model from standard viewpoints (for the AI visual check); the camera is put back after. */
@@ -397,17 +578,28 @@ export class Viewport3D {
   focus(id) {
     const it = this.items.get(id);
     if (!it) return;
-    const b = new THREE.Box3().setFromObject(it.outer);
+    let b;
+    if (it.outer) {
+      b = new THREE.Box3().setFromObject(it.outer);
+    } else {
+      const off = it.base.clone().add(it.pull);
+      b = new THREE.Box3(
+        new THREE.Vector3(...it.comp.world_bounds.min).add(off),
+        new THREE.Vector3(...it.comp.world_bounds.max).add(off)
+      );
+    }
     const c = b.getCenter(new THREE.Vector3());
     const offset = this.camera.position.clone().sub(this.controls.target);
     this.controls.target.copy(c);
     this.camera.position.copy(c).add(offset.setLength(Math.max(b.getSize(new THREE.Vector3()).length() * 2.5, this.radius * 1.2)));
+    this.requestRender();
   }
 
   focusPoint(p) {
     const offset = this.camera.position.clone().sub(this.controls.target);
     this.controls.target.set(...p);
     this.camera.position.copy(this.controls.target).add(offset.setLength(this.radius * 0.9));
+    this.requestRender();
   }
 
   setExplode(f) {
@@ -416,13 +608,16 @@ export class Viewport3D {
     for (const it of this.items.values()) {
       const d = it.dir.lengthSq() > 1e-6 ? it.dir.clone().normalize() : new THREE.Vector3(0, 1, 0);
       it.base.copy(d.multiplyScalar(k));
-      this._place(it);
+      if (it.outer) this._place(it);
     }
+    if (this._batched) this._syncBatchedOffsets();
     this._showLinks();
+    this.requestRender();
   }
 
   /** A board's group: exploded offset + pulled-out offset + its motion (turned about a pivot or slid). */
   _place(it) {
+    if (!it.outer) return;
     it.outer.quaternion.copy(it.motionTurn || new THREE.Quaternion());
     it.outer.position.copy(it.base).add(it.pull);
     if (it.motionShift) it.outer.position.add(it.motionShift);
@@ -521,8 +716,10 @@ export class Viewport3D {
     const it = this.items.get(id);
     if (!it) return;
     it.pull.copy(v || new THREE.Vector3());
-    this._place(it);
+    if (it.outer) this._place(it);
+    else this._syncBatchedOffsets([it]);
     this._showLinks();
+    this.requestRender();
   }
 
   resetPulls() {
@@ -584,27 +781,54 @@ export class Viewport3D {
 
   setEdges(on) {
     this.showEdges = on;
-    for (const it of this.items.values()) it.edges.visible = on || it.comp.id === this.selected;
+    if (this._batched) {
+      this._batched.lines.visible = on;
+    } else {
+      for (const it of this.items.values()) it.edges.visible = on || it.comp.id === this.selected;
+    }
+    this.requestRender();
   }
 
   setSelected(id) {
     const changed = id !== this.selected;
+    const prevId = this.selected;
     this.selected = id;
     if (changed && !this._linking && [...this.items.values()].some((it) => it.pull.lengthSq() > 0.01)) {
       this._linking = true;           // the pulled-out board whose joints are shown follows the selection
       this._showLinks();
       this._linking = false;
     }
+    if (this._batched) {
+      const sArr = this._batched.sHiAttr.array, lArr = this._batched.lColAttr.array;
+      const selCol = new THREE.Color(SELECT_EDGE);
+      for (const [cid, it] of this.items) {
+        const sel = cid === id, partner = this.partners.has(cid);
+        const hi = sel ? 1.0 : partner ? 2.0 : it.comp.state === 'error' ? 3.0 : 0.0;
+        const ec = sel ? selCol : new THREE.Color(STATE_EDGE[it.comp.state] || STATE_EDGE.joined);
+        const [ss, sn] = it.solidRange, [ls, ln] = it.lineRange;
+        for (let i = ss; i < ss + sn; i++) sArr[i] = hi;
+        for (let i = ls; i < ls + ln; i++) { lArr[i * 3] = ec.r; lArr[i * 3 + 1] = ec.g; lArr[i * 3 + 2] = ec.b; }
+      }
+      this._batched.sHiAttr.needsUpdate = true;
+      this._batched.lColAttr.needsUpdate = true;
+      this.requestRender();
+      return;
+    }
     for (const [cid, it] of this.items) {
       const sel = cid === id, partner = this.partners.has(cid);
-      it.mesh.material.forEach((m) => {
-        m.emissive.setHex(sel ? 0x1d4ed8 : partner ? 0x0f766e : it.comp.state === 'error' ? 0x5a0d10 : 0x000000);
-        m.emissiveIntensity = sel ? 0.32 : partner ? 0.35 : 0.25;
-      });
+      const state = sel ? 'sel' : partner ? 'partner' : it.comp.state === 'error' ? 'error' : 'normal';
+      if (it.hasDecals) {
+        const em = sel ? 0x1d4ed8 : partner ? 0x0f766e : it.comp.state === 'error' ? 0x5a0d10 : 0x000000;
+        const ei = sel ? 0.32 : partner ? 0.35 : it.comp.state === 'error' ? 0.25 : 0;
+        it.mesh.material.forEach((m) => { m.emissive.setHex(em); m.emissiveIntensity = ei; });
+      } else {
+        it.mesh.material = it.comp.colors ? this._paint(it.mesh.geometry, it.comp.colors, state) : this._materials(it.comp, state);
+      }
       it.edges.material.color.setHex(sel ? SELECT_EDGE : STATE_EDGE[it.comp.state] || STATE_EDGE.joined);
       it.edges.material.opacity = sel ? 1 : 0.7;
       it.edges.visible = this.showEdges || sel;
     }
+    if (prevId !== id) this.requestRender();
   }
 
   _ray(ev) {
@@ -614,8 +838,29 @@ export class Viewport3D {
     return this.raycaster;
   }
 
+  _findBatchedId(vertIndex) {
+    const ranges = this._batched.ranges;
+    let lo = 0, hi = ranges.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const r = ranges[mid];
+      if (vertIndex < r.start) hi = mid - 1;
+      else if (vertIndex >= r.end) lo = mid + 1;
+      else return r.id;
+    }
+    return null;
+  }
+
   _hit(ev) {
-    return this._ray(ev).intersectObjects([...this.items.values()].map((i) => i.mesh), false)[0] || null;
+    const ray = this._ray(ev);
+    if (this._batched) {
+      const hits = ray.intersectObject(this._batched.mesh, false);
+      if (!hits.length) return null;
+      const hit = hits[0];
+      const id = this._findBatchedId((hit.faceIndex || 0) * 3);
+      return id ? { object: { userData: { id } }, point: hit.point, distance: hit.distance } : null;
+    }
+    return ray.intersectObjects([...this.items.values()].map((i) => i.mesh), false)[0] || null;
   }
 
   _pick(ev) {
@@ -625,6 +870,7 @@ export class Viewport3D {
   _bindPointer() {
     const el = this.renderer.domElement;
     let down = null;
+    let lastHover = 0;
     // capture phase: a drag that pulls a board must start before the orbit controls see the press
     el.addEventListener('pointerdown', (e) => {
       down = [e.clientX, e.clientY];
@@ -646,7 +892,12 @@ export class Viewport3D {
         if (p) this.setPull(this.dragging.id, this.dragging.pull.clone().add(p.sub(this.dragging.start)));
         return;
       }
-      if (!down) this.onHover?.(this._pick(e), e);
+      if (!down) {
+        const now = performance.now();
+        if (this._batched && now - lastHover < 45) return;
+        lastHover = now;
+        this.onHover?.(this._pick(e), e);
+      }
     });
     el.addEventListener('pointerup', (e) => {
       if (this.dragging) {

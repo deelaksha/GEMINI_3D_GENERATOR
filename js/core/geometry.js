@@ -7,7 +7,7 @@ export const GeometryEngine = {
   /**
    * Generates a Three.js ExtrudeGeometry for a given part 2D definition.
    */
-  createThreeExtrude(geoData, thickness) {
+  createThreeExtrude(geoData, thickness, opts = {}) {
     if (typeof THREE === 'undefined') return null;
 
     const shape = new THREE.Shape();
@@ -42,7 +42,13 @@ export const GeometryEngine = {
       });
     }
 
-    const extrudeSettings = {
+    const fast = Boolean(opts.fast);
+    const extrudeSettings = fast ? {
+      depth: thickness,
+      bevelEnabled: false,
+      steps: 1,
+      curveSegments: opts.curveSegments || 4
+    } : {
       depth: thickness,
       bevelEnabled: true,
       bevelSegments: 1,

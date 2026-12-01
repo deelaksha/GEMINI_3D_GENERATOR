@@ -227,7 +227,7 @@ export class CodeEditorPanel {
         autoCloseBrackets: true,
         indentUnit: 2,
         tabSize: 2,
-        lineWrapping: true
+        lineWrapping: false
       });
 
       this.editor.on('cursorActivity', () => {
@@ -238,6 +238,11 @@ export class CodeEditorPanel {
 
       this.editor.on('change', () => {
         this.hasUnsavedChanges = true;
+        const huge = this.editor.lineCount() > 5000;
+        if (this.editor.getOption('matchBrackets') === huge) {
+          this.editor.setOption('matchBrackets', !huge);
+          this.editor.setOption('autoCloseBrackets', !huge);
+        }
         const status = document.getElementById('editor-status-text');
         if (status) status.innerText = 'Unsaved changes';
       });
@@ -594,6 +599,7 @@ export class CodeEditorPanel {
     }
 
     if (status) status.innerText = 'Parsing & validating...';
+    await new Promise(r => setTimeout(r, 0));
 
     const result = await DesignParser.parseAndValidate(code, { allowCode: true });   // the user's own code, typed here
     if (!result.success) {

@@ -304,8 +304,9 @@ def generate_cut_paths(design, nesting, compensate_kerf=False, include_labels=Tr
     n_reliefs = 0
     sheets = [{'index': i, 'paths': [], 'labels': [], 'images': []} for i in range(nesting['sheet_count'])]
     issues = []
+    comp_by_id = {c['id']: c for c in design['components']}
     for pm in nesting['placements']:
-        comp = find_component(design, pm['id'])
+        comp = comp_by_id.get(pm['id']) or find_component(design, pm['id'])
         pl = Plate(design, comp)
         tf = lambda p: [round(v, 4) for v in transform_point(p, pm['rotation'], pm['tx'], pm['ty'])]
         sheet = sheets[pm['sheet']]

@@ -51,7 +51,15 @@ class FirebaseDesignService {
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(designs));
     } catch (e) {
-      console.warn('[DesignService] Error writing local cache:', e);
+      // Oversized 30k-line designs can exceed localStorage's ~5 MB quota; keep metadata-only fallback so other designs persist.
+      try {
+        const compact = designs.map(d => (d.jsCode && d.jsCode.length > 300_000)
+          ? { ...d, jsCode: undefined, oversizedLocal: true }
+          : d);
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(compact));
+      } catch (e2) {
+        console.warn('[DesignService] Error writing local cache:', e2);
+      }
     }
   }
 

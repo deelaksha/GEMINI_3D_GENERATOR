@@ -248,8 +248,36 @@ def near_boundary(p, poly, tol):
     return False
 
 
+def _rect_bounds_if_axis_aligned(poly):
+    """If `poly` is a 4-vertex axis-aligned rectangle, return (x0, y0, x1, y1); else None."""
+    if len(poly) != 4:
+        return None
+    xs = sorted({round(p[0], 9) for p in poly})
+    ys = sorted({round(p[1], 9) for p in poly})
+    if len(xs) != 2 or len(ys) != 2:
+        return None
+    # Verify all 4 corners are distinct (non-degenerate axis-aligned rectangle)
+    pts = {(round(p[0], 9), round(p[1], 9)) for p in poly}
+    if len(pts) != 4:
+        return None
+    return min(p[0] for p in poly), min(p[1] for p in poly), max(p[0] for p in poly), max(p[1] for p in poly)
+
+
 def polygon_distance(pa, pb):
     """Minimum distance between two polygon boundaries (0 if they cross)."""
+    ra, rb = _rect_bounds_if_axis_aligned(pa), _rect_bounds_if_axis_aligned(pb)
+    if ra is not None and rb is not None:
+        # Disjoint or overlapping axis-aligned rectangles
+        if ra[0] < rb[2] - EPS and rb[0] < ra[2] - EPS and ra[1] < rb[3] - EPS and rb[1] < ra[3] - EPS:
+            # Check if one lies strictly inside the other without crossing boundaries
+            if (ra[0] > rb[0] + EPS and ra[2] < rb[2] - EPS and ra[1] > rb[1] + EPS and ra[3] < rb[3] - EPS):
+                return min(ra[0] - rb[0], rb[2] - ra[2], ra[1] - rb[1], rb[3] - ra[3])
+            if (rb[0] > ra[0] + EPS and rb[2] < ra[2] - EPS and rb[1] > ra[1] + EPS and rb[3] < ra[3] - EPS):
+                return min(rb[0] - ra[0], ra[2] - rb[2], rb[1] - ra[1], ra[3] - rb[3])
+            return 0.0
+        dx = max(0.0, ra[0] - rb[2], rb[0] - ra[2])
+        dy = max(0.0, ra[1] - rb[3], rb[1] - ra[3])
+        return math.hypot(dx, dy)
     na, nb = len(pa), len(pb)
     for i in range(na):
         for j in range(nb):
@@ -261,6 +289,9 @@ def polygon_distance(pa, pb):
 
 def polygons_overlap(pa, pb):
     """True if the two polygon *areas* share interior points."""
+    ra, rb = _rect_bounds_if_axis_aligned(pa), _rect_bounds_if_axis_aligned(pb)
+    if ra is not None and rb is not None:
+        return ra[0] < rb[2] - EPS and rb[0] < ra[2] - EPS and ra[1] < rb[3] - EPS and rb[1] < ra[3] - EPS
     na, nb = len(pa), len(pb)
     for i in range(na):
         for j in range(nb):
@@ -433,6 +464,73 @@ def near_pairs(boxes, gap):
     for i in large:
         for j in range(n):
             if j != i and (j not in big or j > i) and close(i, j):
+                pairs.append((i, j) if i < j else (j, i))
+    pairs.sort()
+    return pairs
+
+
+def aabb_candidate_pairs(boxes, pad=0.0):
+    """Sweep-and-prune broad phase over 3D boxes ``[(lo, hi), ...]``.
+
+    Returns sorted index pairs ``(i, j)`` with ``i < j`` whose AABBs overlap
+    when expanded by ``pad`` on every axis.
+    """
+    n = len(boxes)
+    if n < 2:
+        return []
+    # Sweep along the axis with widest min-bound spread so stacked or elongated assemblies still prune well.
+    best_ax = 0
+    best_span = -1.0
+    for ax in range(3):
+        vals = [b[0][ax] for b in boxes]
+        span = max(vals) - min(vals)
+        if span > best_span:
+            best_span = span
+            best_ax = ax
+    ax1, ax2 = (1, 2) if best_ax == 0 else (0, 2) if best_ax == 1 else (0, 1)
+    order = sorted(range(n), key=lambda idx: boxes[idx][0][best_ax])
+    pairs = []
+    for p in range(n):
+        i = order[p]
+        loi, hii = boxes[i]
+        limit = hii[best_ax] + pad
+        loi1, hii1 = loi[ax1] - pad, hii[ax1] + pad
+        loi2, hii2 = loi[ax2] - pad, hii[ax2] + pad
+        for q in range(p + 1, n):
+            j = order[q]
+            loj, hij = boxes[j]
+            if loj[best_ax] > limit:
+                break
+            if loj[ax1] <= hii1 and hij[ax1] >= loi1 and loj[ax2] <= hii2 and hij[ax2] >= loi2:
+                pairs.append((i, j) if i < j else (j, i))
+    pairs.sort()
+    return pairs
+
+
+def bbox_candidate_pairs_2d(boxes, pad=0.0):
+    """Sweep-and-prune broad phase over 2D boxes ``[(x0, y0, x1, y1), ...]``.
+
+    Returns sorted index pairs ``(i, j)`` with ``i < j`` within ``pad`` on both axes.
+    """
+    n = len(boxes)
+    if n < 2:
+        return []
+    span_x = max(b[0] for b in boxes) - min(b[0] for b in boxes)
+    span_y = max(b[1] for b in boxes) - min(b[1] for b in boxes)
+    ax, other = (0, 1) if span_x >= span_y else (1, 0)
+    order = sorted(range(n), key=lambda idx: boxes[idx][ax])
+    pairs = []
+    for p in range(n):
+        i = order[p]
+        bi = boxes[i]
+        limit = bi[ax + 2] + pad
+        lo_o, hi_o = bi[other] - pad, bi[other + 2] + pad
+        for q in range(p + 1, n):
+            j = order[q]
+            bj = boxes[j]
+            if bj[ax] > limit:
+                break
+            if bj[other] <= hi_o and bj[other + 2] >= lo_o:
                 pairs.append((i, j) if i < j else (j, i))
     pairs.sort()
     return pairs

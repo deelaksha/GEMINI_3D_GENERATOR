@@ -30,19 +30,34 @@ export class Sheet2D {
     new ResizeObserver(() => this._apply()).observe(svg);
   }
 
-  load(layout, { mode = 'design', states = {} } = {}) {
+  load(layout, { mode = 'design', states = {}, sheetPage = null } = {}) {
     this.layout = layout;
     this.mode = mode;
+    this.states = states;
     this.svg.innerHTML = '';
     this.groups.clear();
     const sheet = layout.nesting.sheet;
+    const allSheets = layout.cut.sheets || [];
+    const totalParts = layout.nesting.placements?.length || 0;
+    const paged = totalParts > 400 && allSheets.length > 1;
+    this.paged = paged;
+    this.sheetPage = paged ? Math.max(0, Math.min(sheetPage ?? 0, allSheets.length - 1)) : 0;
+    this._syncSheetPager(allSheets.length);
+
     const defs = el('defs', {}, this.svg);
     const pat = el('pattern', { id: 'grid10', width: 10, height: 10, patternUnits: 'userSpaceOnUse' }, defs);
     el('path', { d: 'M10 0H0V10', fill: 'none', stroke: 'rgba(0,0,0,.06)', 'stroke-width': 0.3 }, pat);
     const world = (this.world = el('g', {}, this.svg));
 
-    layout.cut.sheets.forEach((s, i) => {
-      const ox = i * (sheet.width + GAP);
+    const placementById = new Map();
+    for (const pm of layout.nesting.placements || []) placementById.set(pm.id, pm);
+    this._placementSheet = new Map();
+    for (const pm of layout.nesting.placements || []) this._placementSheet.set(pm.id, pm.sheet);
+
+    const sheetsToRender = paged ? [[allSheets[this.sheetPage], this.sheetPage]] : allSheets.map((s, i) => [s, i]);
+    for (const [s, i] of sheetsToRender) {
+      if (!s) continue;
+      const ox = paged ? 0 : i * (sheet.width + GAP);
       const g = el('g', { transform: `translate(${ox},0)` }, world);
       el('rect', { x: 0, y: 0, width: sheet.width, height: sheet.height, rx: 1.5,
         fill: mode === 'production' ? '#f4f1ea' : '#e9dcc4', stroke: '#000', 'stroke-opacity': 0.25, 'stroke-width': 0.4 }, g);
@@ -51,8 +66,10 @@ export class Sheet2D {
       el('rect', { x: ux0, y: uy0, width: ux1 - ux0, height: uy1 - uy0, fill: 'none', stroke: '#6b7280',
         'stroke-width': 0.3, 'stroke-dasharray': '3 2', opacity: 0.7 }, g);
       const t = el('text', { x: 0, y: -6, 'font-size': 8, fill: '#8b96a6', 'font-family': 'Inter, sans-serif' }, g);
-      t.textContent = `Sheet ${i + 1} / ${layout.cut.sheets.length} · ${sheet.name} ${sheet.width} × ${sheet.height} mm`;
+      t.textContent = `Sheet ${i + 1} / ${allSheets.length} · ${sheet.name} ${sheet.width} × ${sheet.height} mm`;
 
+      const labelByPart = new Map();
+      for (const lab of s.labels || []) labelByPart.set(lab.part, lab);
       const byPart = new Map();
       s.paths.forEach((p) => {
         if (!byPart.has(p.part)) byPart.set(p.part, []);
@@ -61,12 +78,14 @@ export class Sheet2D {
       for (const [part, paths] of byPart) {
         const pg = el('g', { 'data-part': part, class: 'part' }, g);
         const outer = paths.find((p) => p.type === 'outer');
+        if (!outer) continue;
         const outline = outer.part_outline || outer.points;          // shared cut lines: the part's full outline
         const inner = paths.filter((p) => p.type === 'inner');
         const holes = inner.filter((p) => p.closed !== false);         // living-hinge lines are open cuts, not holes
         const d = ptsToD(outline) + holes.map((p) => (p.shape === 'circle' ? circleD(p.center, p.radius) : ptsToD(p.points))).join('');
         const state = states[part];
-        const pmColor = layout.nesting.placements.find((p) => p.id === part)?.color;     // colouring on
+        const pm = placementById.get(part);
+        const pmColor = pm?.color;     // colouring on
         const body = el('path', { d, 'fill-rule': 'evenodd', fill: pmColor || (mode === 'production' ? '#fffdf8' : '#d6b483'),
           stroke: 'none', class: 'part-body' }, pg);
         if (state === 'error') body.setAttribute('fill', '#e9a4a4');
@@ -84,20 +103,46 @@ export class Sheet2D {
         }
         el('path', { d: ptsToD(outline), fill: 'none', stroke: 'var(--cut)', 'stroke-width': 1.1,
           'vector-effect': 'non-scaling-stroke', class: 'outline' }, pg);
-        const lab = s.labels.find((l) => l.part === part);
+        const lab = labelByPart.get(part);
         if (lab) {
           const tx = el('text', { x: lab.position[0], y: lab.position[1] + lab.size * 0.35, 'font-size': lab.size,
             'text-anchor': 'middle', fill: '#3b2a18', 'font-family': 'Inter, sans-serif', 'font-weight': 600,
             class: 'label' }, pg);
           tx.textContent = part;
         }
-        const pm = layout.nesting.placements.find((p) => p.id === part);
         this.groups.set(part, { g: pg, ox, bbox: pm?.bbox, sheet: i });
       }
-    });
+    }
     this.setLabels(this.labels);
     this.setSelected(this.selected);
     if (!this._fitted) { this.fit(); this._fitted = true; }
+  }
+
+  _syncSheetPager(totalSheets) {
+    const host = this.svg.parentElement;
+    if (!host) return;
+    let pager = host.querySelector('.sheet2d-pager');
+    if (!this.paged) {
+      if (pager) pager.hidden = true;
+      return;
+    }
+    if (!pager) {
+      pager = document.createElement('div');
+      pager.className = 'sheet2d-pager';
+      pager.style.cssText = 'position:absolute;left:10px;top:10px;z-index:5;display:flex;align-items:center;gap:6px;background:rgba(15,23,42,.86);color:#e2e8f0;padding:4px 8px;border-radius:6px;font-size:12px;border:1px solid rgba(148,163,184,.25)';
+      pager.innerHTML = '<button type="button" data-p="-1" class="tool">◀</button><span class="sheet2d-pg-txt"></span><button type="button" data-p="1" class="tool">▶</button>';
+      pager.querySelectorAll('button').forEach((b) => {
+        b.onclick = () => {
+          const next = this.sheetPage + Number(b.dataset.p);
+          if (next < 0 || next >= (this.layout?.cut?.sheets?.length || 1)) return;
+          this._fitted = false;
+          this.load(this.layout, { mode: this.mode, states: this.states, sheetPage: next });
+        };
+      });
+      host.appendChild(pager);
+    }
+    pager.hidden = false;
+    pager.querySelector('.sheet2d-pg-txt').textContent = `Sheet ${this.sheetPage + 1} / ${totalSheets}`;
   }
 
   setLabels(on) {
@@ -118,13 +163,20 @@ export class Sheet2D {
 
   fit() {
     if (!this.layout) return;
-    const s = this.layout.nesting.sheet, n = this.layout.cut.sheets.length || 1;
+    const s = this.layout.nesting.sheet, n = this.paged ? 1 : (this.layout.cut.sheets.length || 1);
     const W = n * s.width + (n - 1) * GAP, H = s.height;
     this.view = { x: -20, y: -24, w: W + 40, h: H + 44 };
     this._apply();
   }
 
   focus(id) {
+    if (this.paged && this._placementSheet?.has(id)) {
+      const sh = this._placementSheet.get(id);
+      if (sh !== this.sheetPage) {
+        this._fitted = false;
+        this.load(this.layout, { mode: this.mode, states: this.states, sheetPage: sh });
+      }
+    }
     const it = this.groups.get(id);
     if (!it?.bbox) return;
     const [x0, y0, x1, y1] = it.bbox;
